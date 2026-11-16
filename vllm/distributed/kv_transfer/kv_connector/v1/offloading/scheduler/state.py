@@ -537,6 +537,9 @@ class RequestOffloadState:
     # The last walk's full-attention hit boundary, so a refused commit can
     # still pin the junction for the recompute.
     junction_boundary: int | None = None
+    # Full-attention hit end (token position) at the latest lookup, before
+    # sliding-window / Mamba groups narrowed it; None if none was proven.
+    full_attention_hit_end: int | None = None
     # An earlier connector may cover tokens between the GPU hit and this load.
     load_start_token: int | None = None
     # Loaded attention keys cover their token positions. Recurrent state
