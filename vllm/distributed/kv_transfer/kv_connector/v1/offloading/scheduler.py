@@ -794,6 +794,12 @@ class OffloadingConnectorScheduler:
         if junction_boundary is None:
             junction_boundary = full_attention_hit_boundary
         req_status.junction_boundary = junction_boundary
+        req_status.full_attention_hit_end = (
+            junction_boundary
+            if junction_boundary
+            and junction_boundary > req_status.num_locally_computed_tokens
+            else None
+        )
         if num_hit_tokens is not None and junction_boundary is not None:
             self._maybe_register_shared_prefix_junction(
                 req_status, junction_boundary, num_hit_tokens
@@ -1041,6 +1047,7 @@ class OffloadingConnectorScheduler:
             return None, False
 
         req_status.num_locally_computed_tokens = num_computed_tokens
+        req_status.full_attention_hit_end = None
 
         num_hit_tokens: int | None
         probe = _LookupProbe()
@@ -1208,6 +1215,10 @@ class OffloadingConnectorScheduler:
         self._current_batch_sync_load_bytes += num_bytes
         self._current_batch_sync_loads.add(req_id)
         return True
+
+    def get_external_full_attention_hit_end(self, request: Request) -> int | None:
+        req_status = self._req_status.get(request.request_id)
+        return None if req_status is None else req_status.full_attention_hit_end
 
     def get_external_cache_hit_sources(
         self,
