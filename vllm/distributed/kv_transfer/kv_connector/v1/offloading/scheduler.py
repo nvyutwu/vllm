@@ -273,6 +273,9 @@ class OffloadingConnectorScheduler:
     """Implementation of Scheduler side methods"""
 
     _offloading_enabled = True
+    # VLLM_LOG_PREFIX_LOOKUP_DETAIL: record each lookup's outcome per request.
+    # A class default too, for schedulers built without __init__ (tests).
+    _log_lookup_detail: bool = False
 
     def __init__(
         self,
