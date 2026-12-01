@@ -27,7 +27,23 @@ the position before the sampled token plus the draft salt, and the token id),
 divided by the temperature exactly as `gumbel_noised_argmax` does. Only the
 summation order of the 256-term bias dot product differs from cuBLAS's GEMV, as
 any GEMM tiling may; ties keep the first token as vLLM's two-level argmax does.
+
+With a draft watermarker (a Philox `GumbelWatermarker`, the draft key of
+`dual_key_gumbel`), the step kernel keys each logit as
+`DraftWatermarker.sample` does: the logits divided by the temperature with an
+IEEE divide (`logits / temperature` in torch), then, for a watermarked row,
+the Philox Gumbel noise of the row's context and the token id under the draft
+key (`philox_gumbel_sample`'s `_philox_gumbel_from_logits`), and for a row
+the mask skips (deduplicated context, watermarking off, temperature 0) the
+request's own draft noise (`gumbel_noised_argmax` without its divide). The
+select launch is the block sampler's own `_draft_step_kernel`
+(`draft_philox_gumbel_sample`): it takes the first largest per-program
+maximum, shifts the row's watermark context and builds the next step's skip
+mask, deduplication included. Token choices, the logits cache and the
+watermark context state are those of vLLM's loop for the same logits.
 """
+
+import os
 
 import torch
 
@@ -39,9 +55,22 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     murmur3_uniform64,
     spec_step_seed,
 )
+from vllm.v1.worker.gpu.sample.watermark import (
+    _CONTEXT_DOMAIN,
+    _UINT32_MASK,
+    _UINT32_MASK_VALUE,
+    _draft_step_kernel,
+    _philox4x32_10,
+    _philox_candidate_words,
+    _philox_gumbel_from_logits,
+    tl_math,
+)
 from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
 logger = init_logger(__name__)
+
+# VLLM_DSPARK_FUSED_WATERMARK=0 sends watermarked draft steps back to vLLM's loop.
+_FUSED_WATERMARK = os.environ.get("VLLM_DSPARK_FUSED_WATERMARK", "1") != "0"
 
 # Vocabulary rows of markov_w2 a tile multiplies at a time (tensor-core N).
 VT = 64
@@ -76,6 +105,57 @@ def _gumbel_key(lf, temp, seed, pos, v, USE_FP64: tl.constexpr):
         u = murmur3_uniform32(seed, pos, v)
         g = -tl.log(-_log1p_neg_stable(u))
     return tl.where(noisy, lf + g, lf)
+
+
+@triton.jit
+def _gumbel_key_divided(lf, temp, seed, pos, v, USE_FP64: tl.constexpr):
+    """`gumbel_noised_argmax`'s key with `APPLY_TEMPERATURE=False` of FP32
+    logits `lf` the caller already divided by the temperature: the watermark
+    sampler's skipped rows, whose logits torch divides before its kernel."""
+    noisy = temp != 0.0
+    if USE_FP64:
+        lf = lf.to(tl.float64)
+        u = murmur3_uniform64(seed, pos, v)
+        g = -tl.log(-tl.log(u))
+    else:
+        u = murmur3_uniform32(seed, pos, v)
+        g = -tl.log(-_log1p_neg_stable(u))
+    return tl.where(noisy, lf + g, lf)
+
+
+@triton.jit
+def _philox_context_state_rows(
+    ctx_rows, key_0, key_1, CONTEXT_WIDTH: tl.constexpr, RB: tl.constexpr
+):
+    """`_philox_context_state` (watermark.py) of RB rows at once: the same
+    operations on [RB] vectors (`ctx_rows`: each row's context pointer)."""
+    state_0 = tl.full([RB], _CONTEXT_DOMAIN, tl.uint32)
+    state_1 = tl.full([RB], CONTEXT_WIDTH, tl.uint32)
+    state_2 = tl.full([RB], 0, tl.uint32)
+    state_3 = tl.full([RB], 0, tl.uint32)
+    for offset in tl.static_range(0, CONTEXT_WIDTH, 4):
+        context_0 = tl.load(ctx_rows + offset).to(tl.uint32)
+        if offset + 1 < CONTEXT_WIDTH:
+            context_1 = tl.load(ctx_rows + offset + 1).to(tl.uint32)
+        else:
+            context_1 = tl.full([RB], _UINT32_MASK - 1, tl.uint32)
+        if offset + 2 < CONTEXT_WIDTH:
+            context_2 = tl.load(ctx_rows + offset + 2).to(tl.uint32)
+        else:
+            context_2 = tl.full([RB], _UINT32_MASK - 2, tl.uint32)
+        if offset + 3 < CONTEXT_WIDTH:
+            context_3 = tl.load(ctx_rows + offset + 3).to(tl.uint32)
+        else:
+            context_3 = tl.full([RB], _UINT32_MASK - 3, tl.uint32)
+        state_0, state_1, state_2, state_3 = _philox4x32_10(
+            (state_0 ^ context_0) & _UINT32_MASK,
+            (state_1 ^ context_1) & _UINT32_MASK,
+            (state_2 ^ context_2) & _UINT32_MASK,
+            (state_3 ^ context_3) & _UINT32_MASK,
+            (key_0 ^ offset) & _UINT32_MASK,
+            key_1,
+        )
+    return state_0, state_1, state_2, state_3
 
 
 @triton.jit
@@ -121,9 +201,10 @@ def _markov_noise_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["wm_key0", "wm_key1"])
 def _markov_step_kernel(
-    prev_tok_ptr,  # [rows_cap] the previous step's tokens (select kernel)
+    prev_tok_ptr,  # the previous step's token of row r at r * prev_stride
+    prev_stride,
     input_ids_ptr,
     anchor_idx_ptr,  # [rows] step 0's previous token: input_ids[anchor_idx[r]]
     w1_ptr,  # markov_w1 [V1, RANK]
@@ -145,6 +226,11 @@ def _markov_step_kernel(
     noise_ptr,  # [rows_cap, k, V] FP32 ``_gumbel_log_arg32`` (``_markov_noise_kernel``)
     noise_stride0,
     noise_stride1,
+    ctx_ptr,  # [rows_cap, CTX_W] the rows' watermark contexts (WM)
+    ctx_stride,
+    skip_ptr,  # [rows_cap] bool: the row samples unwatermarked this step (WM)
+    wm_key0,  # the draft key's low and high 32 bits (WM)
+    wm_key1,
     num_rows,
     vocab,
     NB,
@@ -156,6 +242,8 @@ def _markov_step_kernel(
     USE_FP64: tl.constexpr,
     SALT: tl.constexpr,
     NOISE: tl.constexpr,  # read the precomputed noise instead of hashing
+    WM: tl.constexpr,  # key with the draft watermarker (DraftWatermarker.sample)
+    CTX_W: tl.constexpr,
 ):
     # Row chunks of one vocabulary range run as neighbouring programs, so the
     # range's markov_w2 tiles come from L2 for all but the first.
@@ -169,7 +257,8 @@ def _markov_step_kernel(
         anchor = tl.load(anchor_idx_ptr + rows, mask=rmask, other=0)
         prev = tl.load(input_ids_ptr + anchor, mask=rmask, other=0).to(tl.int64)
     else:
-        prev = tl.load(prev_tok_ptr + rows64, mask=rmask, other=0)
+        prev = tl.load(prev_tok_ptr + rows64 * prev_stride, mask=rmask, other=0)
+        prev = prev.to(tl.int64)
     k = tl.arange(0, RANK)
     # [RB, RANK] Markov embeddings of the previous tokens.
     emb = tl.load(
@@ -184,6 +273,21 @@ def _markov_step_kernel(
     pos = tl.load(pos_ptr + rows64 * pos_stride + STEP, mask=rmask, other=1) - 1
     pos = pos.to(tl.int64) + SALT
     cmask = rmask & valid & (crow >= 0)
+    if WM:
+        # The watermark sampler divides by the temperature (1 at temperature
+        # 0) in torch, an IEEE divide; div_rn rounds alike.
+        tdiv = tl.where(temp == 0.0, 1.0, temp)
+        skip = tl.load(skip_ptr + rows64, mask=rmask, other=1) != 0
+        any_skip = tl.max(skip.to(tl.int32), axis=0) > 0
+        any_wm = tl.min(skip.to(tl.int32), axis=0) == 0
+        key0 = wm_key0.to(tl.uint32)
+        key1 = wm_key1.to(tl.uint32)
+        # Each row's Philox context state (philox_gumbel_sample keys a row
+        # once, then each group of four tokens).
+        ctx_row = ctx_ptr + tl.where(rmask, rows64, 0) * ctx_stride
+        st0, st1, st2, st3 = _philox_context_state_rows(ctx_row, key0, key1, CTX_W, RB)
+        st0, st1 = st0[:, None], st1[:, None]
+        st2, st3 = st2[:, None], st3[:, None]
 
     best_val = tl.full([RB], float("-inf"), tl.float64 if USE_FP64 else tl.float32)
     best_idx = tl.zeros([RB], tl.int64)
@@ -217,7 +321,26 @@ def _markov_step_kernel(
             logits,
             mask=cmask[:, None] & vmask[None, :],
         )
-        if NOISE:
+        if WM:
+            lf = tl_math.div_rn(logits.to(tl.float32), tdiv[:, None])
+            x = tl.full([RB, VT], float("-inf"), tl.float64 if USE_FP64 else tl.float32)
+            if any_wm:
+                # philox_gumbel_block_argmax's words: four tokens per Philox
+                # call, laid out in token order.
+                groups = (v0 + t) // 4 + tl.arange(0, VT // 4)
+                groups = groups[None, :] + tl.zeros([RB, VT // 4], tl.int32)
+                w0, w1, w2_, w3 = _philox_candidate_words(
+                    groups, st0, st1, st2, st3, key0, key1
+                )
+                words = tl.interleave(tl.interleave(w0, w2_), tl.interleave(w1, w3))
+                xw = _philox_gumbel_from_logits(lf, words)
+                x = tl.where(skip[:, None], x, xw)
+            if any_skip:
+                xs = _gumbel_key_divided(
+                    lf, temp[:, None], seed[:, None], pos[:, None], v[None, :], USE_FP64
+                )
+                x = tl.where(skip[:, None], xs, x)
+        elif NOISE:
             # ``_gumbel_key``'s FP32 path with the hash and the inner log read
             # back: the same operations, in the same kernel, from the outer log on.
             noisy = temp[:, None] != 0.0
@@ -312,6 +435,10 @@ class FusedMarkov:
         self.device = device
         self.noise = None  # [NOISE_ROWS * V] FP32, at the first noise launch
         self.stream = None
+        # Watermarked steps: the skip mask and step-major request indices.
+        self.skip = None
+        self.idx_steps = None
+        self.step_ids = None
 
     def noise_rows(self, num_reqs, n_spec):
         """Whether this batch's Gumbel noise is precomputed (FP32 noise, at most
@@ -327,6 +454,7 @@ class FusedMarkov:
                 NOISE_ROWS * self.vocab, dtype=torch.float32, device=self.device
             )
             self.stream = torch.cuda.Stream(device=self.device)
+        assert self.stream is not None
         main = torch.cuda.current_stream(self.device)
         assert self.stream is not None
         self.stream.wait_stream(main)
@@ -360,7 +488,8 @@ class FusedMarkov:
     def run(self, spec, num_reqs, base_logits, w1, w2, noise=None):
         """`base_logits`: [num_reqs, k, V]; writes the draft logits cache and
         `spec.draft_tokens[:num_reqs]`. `noise`: `fork_noise`'s (joined), or
-        None to hash the noise in the steps."""
+        None to hash the noise in the steps. With a draft watermarker, the steps
+        sample as `DraftWatermarker.sample` and update its context state."""
         n_spec = base_logits.shape[1]
         use_noise = noise is not None
         if noise is None:
@@ -374,10 +503,75 @@ class FusedMarkov:
         sample_pos = spec.sample_pos[: num_reqs * n_spec].view(num_reqs, n_spec)
         cache = spec.draft_logits.values
         tokens = spec.draft_tokens
+        dw = spec.draft_watermarker
+        wm = dw is not None
+        if wm:
+            state = dw.state
+            ctx = state.contexts
+            ctx_w = ctx.shape[-1]
+            key = dw.watermarker.prf.key
+            wm_args = (
+                ctx,
+                ctx.stride(0),
+                self._skip_mask(),
+                key & _UINT32_MASK_VALUE,
+                key >> 32,
+            )
+            idx_steps, step_ids = self._step_major(idx_map, n_spec, num_reqs)
+            dedup = state.deduplicate_contexts != "none"
+            all_ids = state.all_token_ids
+
+            def finish(step):
+                # draft_philox_gumbel_sample's finish_step: sample step `step`
+                # (writes draft_tokens[:, step], shifts the contexts), then the
+                # next step's skip mask (watermarking off, temperature 0, or a
+                # context deduplicated against history and earlier drafts).
+                nxt = min(step + 1, n_spec - 1)
+                out_max, out_arg = self.bufs
+                _draft_step_kernel[(num_reqs,)](
+                    tokens,
+                    tokens.stride(0),
+                    step,
+                    out_arg,
+                    out_max,
+                    self.nb,
+                    ctx,
+                    ctx.stride(0),
+                    wm_args[2],
+                    idx_steps[nxt],
+                    step_ids[nxt],
+                    spec.temperature,
+                    state.enabled,
+                    all_ids,
+                    0 if all_ids is None else all_ids.stride(0),
+                    state.prompt_lens,
+                    state.total_lens,
+                    state.prior_contexts,
+                    state.prior_contexts.stride(0),
+                    state.prior_contexts.stride(1),
+                    CONTEXT_WIDTH=ctx_w,
+                    NUM_SPECULATIVE_STEPS=state.prior_contexts.shape[1],
+                    MAX_HISTORY=state.deduplicate_contexts_max_history or 0,
+                    INCLUDE_PROMPT=state.deduplicate_contexts == "all",
+                    DEDUPLICATE=dedup,
+                    SAMPLE=step >= 0,
+                    PREPARE_NEXT=step + 1 < n_spec,
+                    BLOCKS_POW2=triton.next_power_of_2(max(self.nb, ctx_w)),
+                )
+
+            finish(-1)
+        else:
+            ctx_w = 4
+            wm_args = (self.prev, 0, self.prev, 0, 0)  # unused (WM=False)
         for step in range(n_spec):
             out_max, out_arg = self.bufs
+            if wm and step > 0:
+                prev, prev_stride = tokens[:, step - 1], tokens.stride(0)
+            else:
+                prev, prev_stride = self.prev, 1
             _markov_step_kernel[grid](
-                self.prev,
+                prev,
+                prev_stride,
                 spec.input_buffers.input_ids,
                 spec._anchor_idx,
                 w1,
@@ -398,6 +592,7 @@ class FusedMarkov:
                 out_arg,
                 noise,
                 *noise_strides,
+                *wm_args,
                 num_reqs,
                 self.vocab,
                 self.nb,
@@ -409,9 +604,14 @@ class FusedMarkov:
                 USE_FP64=self.use_fp64,
                 SALT=_DRAFT_NOISE_SALT,
                 NOISE=use_noise,
+                WM=wm,
+                CTX_W=ctx_w,
                 num_warps=4,
                 num_stages=2,
             )
+            if wm:
+                finish(step)
+                continue
             _markov_select_kernel[(num_reqs,)](
                 out_max,
                 out_arg,
@@ -424,6 +624,27 @@ class FusedMarkov:
                 NB_POW2=self.nb_pow2,
             )
 
+    def _skip_mask(self):
+        if self.skip is None:
+            self.skip = torch.zeros(self.max_rows, dtype=torch.bool, device=self.device)
+        return self.skip
+
+    def _step_major(self, idx_map, n_spec, num_reqs):
+        """Step-major request indices and draft-step ids of the rows (the select
+        launch reads the next step's as contiguous per-row arrays)."""
+        if self.idx_steps is None or self.idx_steps.shape[0] < n_spec:
+            self.idx_steps = torch.empty(
+                n_spec, self.max_rows, dtype=idx_map.dtype, device=self.device
+            )
+            self.step_ids = (
+                torch.arange(n_spec, dtype=torch.int64, device=self.device)[:, None]
+                .expand(n_spec, self.max_rows)
+                .contiguous()
+            )
+        idx_steps = self.idx_steps[:n_spec, :num_reqs]
+        idx_steps.copy_(idx_map.t())
+        return idx_steps, self.step_ids
+
 
 def why_not(spec, model, num_reqs):
     """Why this draft step takes vLLM's loop, or None when the fused launches
@@ -432,7 +653,9 @@ def why_not(spec, model, num_reqs):
     if spec.draft_logits is None:
         return "greedy drafts"
     if spec.draft_watermarker is not None:
-        return "a draft watermarker"
+        why = _why_not_watermark(spec.draft_watermarker)
+        if why is not None:
+            return why
     if spec._d2t_scatter_index is not None:
         return "a reduced draft vocabulary"
     if spec.use_confidence_head:
@@ -456,6 +679,26 @@ def why_not(spec, model, num_reqs):
         return "a quantized Markov head"
     if num_reqs < 1:
         return "no requests"
+    return None
+
+
+def _why_not_watermark(dw):
+    """Why the fused launches cannot sample as this draft watermarker, or None."""
+    from vllm.v1.watermarking.gumbel import GumbelWatermarker
+    from vllm.v1.watermarking.prfs import PhiloxPRF
+
+    if not _FUSED_WATERMARK:
+        return "a draft watermarker (VLLM_DSPARK_FUSED_WATERMARK=0)"
+    wmk = dw.watermarker
+    if type(wmk) is not GumbelWatermarker or type(wmk.prf) is not PhiloxPRF:
+        return f"a draft watermarker ({type(wmk).__name__}, not Philox Gumbel)"
+    state = dw.state
+    if state.contexts.stride(-1) != 1 or state.contexts.dtype != torch.int64:
+        return "a draft watermarker (context layout)"
+    if state.deduplicate_contexts != "none" and (
+        state.all_token_ids is None or state.total_lens is None
+    ):
+        return "a draft watermarker (no token history)"
     return None
 
 
@@ -486,7 +729,9 @@ def sample_sequential(spec, model, num_reqs: int, head_hidden: torch.Tensor) -> 
         sharded.disable(f"lm_head shard width {local.shape[-1]}")
     fused = _fused(spec, w1, w2, head_hidden.device)
     noise = None
-    if fused.noise_rows(num_reqs, n_spec):
+    # The precomputed noise is the unwatermarked draws' (murmur3); a watermarked
+    # step hashes the few rows its skip mask sends there in the steps.
+    if spec.draft_watermarker is None and fused.noise_rows(num_reqs, n_spec):
         noise = fused.fork_noise(spec, num_reqs, n_spec)
     sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
     base_logits = model.compute_draft_logits(sample_hidden)
@@ -508,6 +753,8 @@ def sample_sequential(spec, model, num_reqs: int, head_hidden: torch.Tensor) -> 
         )
         return _loop_rest(spec, model, num_reqs, base_logits)
     fused.run(spec, num_reqs, base_logits.view(num_reqs, n_spec, vocab), w1, w2, noise)
+    if spec.draft_watermarker is not None:
+        logger.info_once("DSpark fused Markov sampling: watermarked draft steps")
     return True
 
 
