@@ -299,6 +299,242 @@ def test_fused_markov_gumbel_keys_match_stock(R, k, rows, monkeypatch):
         assert torch.equal(got.view(torch.int32), ref[valid].view(torch.int32))
 
 
+# Watermarked draft steps (a dual_key_gumbel draft key: a Philox GumbelWatermarker
+# behind DSpark's DraftWatermarker), fused against vLLM's loop.
+WM_KEY = 0x5EED_0F_D5_AA_77_13_42  # any 64-bit key; both halves are used
+WM_W = 4
+
+
+def _watermark(spec, R, k, vocab, dedup, max_history, g, key=WM_KEY):
+    """Give `spec` the draft watermarker of a dual_key_gumbel config (key A)
+    and a prepared per-row context state: half the requests have a periodic
+    history, so their first contexts repeat (deduplicated, sampled without the
+    watermark), one request has watermarking off and the rest are watermarked."""
+    from vllm.v1.watermarking.gumbel import GumbelWatermarker
+    from vllm.v1.watermarking.spec_decode import DraftWatermarker
+
+    max_reqs = spec.max_num_reqs
+    dw = DraftWatermarker(
+        GumbelWatermarker(key, WM_W, "philox"),
+        max_reqs,
+        torch.device("cuda"),
+        k,
+        dedup,
+        max_history,
+    )
+    hist = 600
+    all_ids = torch.randint(0, vocab, (max_reqs, hist), generator=g, device="cuda")
+    period = torch.arange(hist, device="cuda") % 7
+    all_ids[::2] = period  # periodic history: repeated contexts
+    all_ids = all_ids.to(torch.int32)
+    prompt = torch.randint(8, 64, (max_reqs,), generator=g, device="cuda").int()
+    total = (
+        prompt
+        + torch.randint(
+            WM_W + 1, hist - 64, (max_reqs,), generator=g, device="cuda"
+        ).int()
+    )
+    slots = spec.sample_idx_mapping.view(R, k)[:, 0].long().clamp(min=0)
+    tl_ = total[slots].long()
+    cols = tl_[:, None] - WM_W + torch.arange(WM_W, device="cuda")[None, :]
+    contexts = all_ids[slots[:, None], cols].long()
+    contexts[0, 0] = -1  # a context reaching into the prompt
+    enabled = torch.ones(R, dtype=torch.bool, device="cuda")
+    if R > 3:
+        enabled[1] = False  # watermarking off for this request
+    dw.prepare(contexts, enabled, all_ids, prompt, total)
+    spec.draft_watermarker = dw
+    return dw
+
+
+def _wm_state(dw):
+    st = dw.state
+    return st.contexts.clone(), st.prior_contexts.clone(), st.enabled.clone()
+
+
+def _wm_restore(dw, saved):
+    st = dw.state
+    st.contexts.copy_(saved[0])
+    st.prior_contexts.copy_(saved[1])
+    st.enabled.copy_(saved[2])
+
+
+def _run_both_wm(R, k, vocab, exact, fp64, dedup, max_history, seed=0):
+    markov._FUSED.clear()
+    spec, model, hh = _setup(R, k, vocab, 256, torch.bfloat16, exact, fp64, seed)
+    g = torch.Generator(device="cuda").manual_seed(seed + 100)
+    dw = _watermark(spec, R, k, vocab, dedup, max_history, g)
+    assert markov.why_not(spec, model, R) is None
+    saved = _wm_state(dw)
+    DSparkSpeculator._sample_sequential(spec, R, hh)
+    ref = (
+        spec.draft_tokens.clone(),
+        spec.draft_logits.values.clone(),
+        *_wm_state(dw)[:2],
+    )
+    _wm_restore(dw, saved)
+    spec.draft_tokens.fill_(-7)
+    spec.draft_logits.values.fill_(0)
+    assert markov.sample_sequential(spec, model, R, hh)
+    got = (
+        spec.draft_tokens.clone(),
+        spec.draft_logits.values.clone(),
+        *_wm_state(dw)[:2],
+    )
+    live = spec.sample_idx_mapping.view(R, k)[:, 0] >= 0
+    return spec, model, hh, dw, saved, ref, got, live
+
+
+@pytest.mark.parametrize(
+    "dedup,max_history",
+    [("none", None), ("single_turn", 8192), ("single_turn", 64), ("all", None)],
+)
+@pytest.mark.parametrize("R,k", [(1, 3), (4, 3), (12, 5), (24, 3), (33, 4), (48, 3)])
+def test_fused_markov_watermark_matches_vllm_loop_exactly(R, k, dedup, max_history):
+    """Exactly representable bias: with the draft watermarker, every live draft
+    token, every cached logit, and the watermark context state (contexts and the
+    deduplication's earlier-draft contexts) equal vLLM's loop."""
+    _, _, _, _, _, ref, got, live = _run_both_wm(
+        R, k, 20480 + 448, True, False, dedup, max_history, seed=R + k
+    )
+    ref_tok, ref_cache, ref_ctx, ref_prior = ref
+    tok, cache, ctx, prior = got
+    assert torch.equal(tok[:R][live], ref_tok[:R][live])
+    assert torch.equal(cache, ref_cache)
+    assert torch.equal(ctx[:R][live], ref_ctx[:R][live])
+    assert torch.equal(prior[:R][live], ref_prior[:R][live])
+
+
+def test_fused_markov_watermark_fp64_gumbel_exact():
+    _, _, _, _, _, ref, got, live = _run_both_wm(
+        5, 4, 8192 + 64, True, True, "single_turn", 8192
+    )
+    assert torch.equal(got[0][:5][live], ref[0][:5][live])
+    assert torch.equal(got[1], ref[1])
+
+
+@pytest.mark.parametrize("R,k", [(8, 3), (24, 3), (48, 3)])
+def test_fused_markov_watermark_sampling_exact_k31_vocab(R, k):
+    """Random weights at the K3.1 vocabulary (the bias may round differently
+    from cuBLAS): every fused draft token is exactly the token vLLM's sampler
+    (`DSparkSpeculator._sample_logits` with the draft watermarker) draws from
+    the logits the fused launch cached, replayed step by step from the same
+    watermark state; and the final watermark state is the replay's."""
+    vocab = 163840
+    spec, model, hh, dw, saved, ref, got, live = _run_both_wm(
+        R, k, vocab, False, False, "single_turn", 8192, seed=7 * R
+    )
+    tok, cache = got[0], got[1]
+    _wm_restore(dw, saved)
+    idx = spec.sample_idx_mapping.view(R, k)
+    pos = spec.sample_pos.view(R, k)
+    for step in range(k):
+        rows = idx[:, step].long()
+        logits = torch.where(
+            (rows >= 0)[:, None],
+            cache[rows.clamp(min=0), step, :vocab],
+            torch.zeros((), dtype=cache.dtype, device="cuda"),
+        )
+        drawn = spec._sample_logits(logits, idx[:, step], pos[:, step], step)
+        assert torch.equal(drawn[live], tok[:R, step][live]), f"step {step}"
+    assert torch.equal(dw.state.contexts[:R][live], got[2][:R][live])
+    assert torch.equal(dw.state.prior_contexts[:R][live], got[3][:R][live])
+    # And against the loop itself: only bias rounding may move a token.
+    same = (tok[:R][live] == ref[0][:R][live]).float().mean().item()
+    assert same > 0.9, same
+
+
+def test_fused_markov_watermark_keys_are_the_watermark():
+    """The watermarked rows really use the draft key: another key gives other
+    draft tokens, and flat logits pick each context's largest Philox uniform
+    (the detector's score -log(1-u) far above its mean of 1)."""
+    from vllm.v1.watermarking.gumbel import GumbelWatermarkDetector
+
+    R, k, vocab = 48, 3, 32768
+    spec, model, hh = _setup(R, k, vocab, 256, torch.bfloat16, True, False, 3)
+    spec.temperature.fill_(1.0)
+    spec.model.compute_draft_logits = lambda h: torch.zeros(
+        h.shape[0], vocab, dtype=torch.bfloat16, device="cuda"
+    )
+    model.compute_draft_logits = spec.model.compute_draft_logits
+    spec.model.model.markov_head.markov_w2.weight.zero_()
+    toks = []
+    for key in (WM_KEY, WM_KEY ^ 1):
+        markov._FUSED.clear()
+        g = torch.Generator(device="cuda").manual_seed(1)
+        dw = _watermark(spec, R, k, vocab, "none", None, g, key=key)
+        dw.state.enabled[:R] = True
+        ctx0 = dw.state.contexts[:R].clone()
+        assert markov.sample_sequential(spec, model, R, hh)
+        toks.append(spec.draft_tokens[:R].clone())
+    live = spec.sample_idx_mapping.view(R, k)[:, 0] >= 0
+    assert (toks[0][live] != toks[1][live]).float().mean() > 0.9
+    # Score key-A tokens with the detector's PRF, contexts as the sampler saw them.
+    det = GumbelWatermarkDetector(WM_KEY, WM_W)
+    ctx = ctx0[live]
+    t = toks[0][live]
+    scores = []
+    for step in range(k):
+        scores.append(det._score_tokens(ctx, t[:, step]))
+        ctx = torch.cat((ctx[:, 1:], t[:, step : step + 1]), dim=-1)
+    mean = torch.cat(scores).mean().item()
+    assert mean > 5.0, mean
+
+
+def test_fused_markov_watermark_cuda_graph():
+    """Captured once with the draft watermarker; replayed after a new prepare
+    (contexts, enabled), seeds and temperatures: equal to vLLM's loop."""
+    markov._FUSED.clear()
+    R, k, vocab = 6, 3, 32768
+    spec, model, hh = _setup(R, k, vocab, 256, torch.bfloat16, True, False, max_reqs=8)
+    g = torch.Generator(device="cuda").manual_seed(2)
+    dw = _watermark(spec, R, k, vocab, "single_turn", 8192, g)
+    saved = _wm_state(dw)
+    assert markov.sample_sequential(spec, model, R, hh)  # warmup (eager)
+    _wm_restore(dw, saved)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s), torch.cuda.graph(graph):
+        markov.sample_sequential(spec, model, R, hh)
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.Generator(device="cuda").manual_seed(9)
+    st = dw.state  # a new step's prepare: new contexts in the same buffers
+    st.contexts[:R] = torch.randint(0, vocab, (R, WM_W), generator=g, device="cuda")
+    st.prior_contexts.zero_()
+    saved = _wm_state(dw)
+    spec.seeds.copy_(
+        torch.randint(0, 2**62, spec.seeds.shape, generator=g, device="cuda")
+    )
+    spec.temperature.mul_(0.7)
+    graph.replay()
+    torch.accelerator.synchronize()
+    got = spec.draft_tokens.clone(), spec.draft_logits.values.clone(), _wm_state(dw)
+    _wm_restore(dw, saved)
+    spec.draft_logits.values.fill_(0)
+    DSparkSpeculator._sample_sequential(spec, R, hh)
+    live = spec.sample_idx_mapping.view(R, k)[:, 0] >= 0
+    assert torch.equal(got[0][:R][live], spec.draft_tokens[:R][live])
+    assert torch.equal(got[1], spec.draft_logits.values)
+    assert torch.equal(got[2][0][:R][live], dw.state.contexts[:R][live])
+
+
+def test_fused_markov_watermark_off_switch(monkeypatch):
+    R, k, vocab = 4, 3, 8192 + 64
+    spec, model, hh = _setup(R, k, vocab, 256, torch.bfloat16, True, False)
+    _watermark(
+        spec,
+        R,
+        k,
+        vocab,
+        "single_turn",
+        8192,
+        torch.Generator(device="cuda").manual_seed(0),
+    )
+    monkeypatch.setattr(markov, "_FUSED_WATERMARK", False)
+    assert "VLLM_DSPARK_FUSED_WATERMARK" in markov.why_not(spec, model, R)
+
+
 # Per-rank drafter shapes (N, K): TP8 / DCP8 and TP1 (DEP).
 GEMM_SHAPES = [
     (2112, 7168),  # fused_qkv_a (replicated)
