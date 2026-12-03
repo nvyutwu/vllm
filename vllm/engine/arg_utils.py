@@ -583,6 +583,7 @@ class EngineArgs:
         CacheConfig, "prefix_cache_retention_interval"
     )
     replay_boundary_alias: bool = CacheConfig.replay_boundary_alias
+    publish_unresumable_removals: bool = CacheConfig.publish_unresumable_removals
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
     offload_backend: str = OffloadConfig.offload_backend
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
@@ -1432,6 +1433,10 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--replay-boundary-alias", **cache_kwargs["replay_boundary_alias"]
+        )
+        cache_group.add_argument(
+            "--publish-unresumable-removals",
+            **cache_kwargs["publish_unresumable_removals"],
         )
         cache_group.add_argument(
             "--kv-cache-dtype-skip-layers", **cache_kwargs["kv_cache_dtype_skip_layers"]
@@ -2357,6 +2362,7 @@ class EngineArgs:
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             replay_boundary_alias=self.replay_boundary_alias,
+            publish_unresumable_removals=self.publish_unresumable_removals,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
             swa_bounded_replay=self.swa_bounded_replay,

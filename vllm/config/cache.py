@@ -303,6 +303,14 @@ class CacheConfig:
     through it copies the block before writing. Requires fine-grained hits
     (`mamba_cache_mode="align"` and a `prefix_match_unit` finer than the
     Mamba block)."""
+    publish_unresumable_removals: bool = False
+    """Hybrid (full-attention + Mamba) prefix caching with KV cache events:
+    publish `BlockRemoved` for a full-attention block as soon as no cached
+    state at or above it can resume through it (its states were evicted),
+    while its data stays cached until reused, and `BlockStored` again if a new
+    state makes it resumable. A KV-event router then credits a worker only
+    with blocks a follow-up can actually reuse. Eviction order and outputs are
+    unchanged. Off by default."""
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
@@ -446,6 +454,7 @@ class CacheConfig:
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
             "replay_boundary_alias",
+            "publish_unresumable_removals",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",

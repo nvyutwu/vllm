@@ -21,6 +21,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     get_kv_cache_kind,
 )
+from vllm.v1.core.unresumable_rows import UnresumableRowPublisher
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -145,6 +146,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        publish_unresumable_removals: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -195,6 +197,42 @@ class KVCacheManager:
             if manager.retains_longer_hit
         )
         self.kv_cache_config = kv_cache_config
+        # `--publish-unresumable-removals` (P4a): publish BlockRemoved for a
+        # full-attention row once no cached Mamba state can resume through it.
+        self.unresumable_rows: UnresumableRowPublisher | None = None
+        if publish_unresumable_removals:
+            groups = kv_cache_config.kv_cache_groups
+            managers = self.coordinator.single_type_managers
+            state_group_ids = [
+                manager.kv_cache_group_id
+                for manager, group in zip(managers, groups)
+                if isinstance(manager, MambaManager)
+                and manager.prefix_caching
+                and group.prefix_cacheable
+            ]
+            row_managers = [
+                manager
+                for manager, group in zip(managers, groups)
+                if isinstance(manager, FullAttentionManager)
+                and group.prefix_cacheable
+                and not manager.retains_longer_hit
+            ]
+            if (
+                enable_caching
+                and enable_kv_cache_events
+                and state_group_ids
+                and row_managers
+                and isinstance(self.coordinator, HybridKVCacheCoordinator)
+            ):
+                self.unresumable_rows = UnresumableRowPublisher(
+                    self.coordinator, row_managers, state_group_ids
+                )
+            else:
+                logger.warning(
+                    "publish_unresumable_removals needs KV cache events, prefix "
+                    "caching and a hybrid full-attention + Mamba model; "
+                    "disabling it."
+                )
         # Full-attention groups hashed per block: their cached prefix of a
         # request grows one hash block at a time.
         self.prefix_probe_group_ids = [
@@ -699,10 +737,12 @@ class KVCacheManager:
         ):
             return None
 
+        hit_blocks = None
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            hit_blocks = new_computed_block_list
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -736,6 +776,8 @@ class KVCacheManager:
             request.num_tokens,
         )
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
+        if self.unresumable_rows is not None:
+            self.unresumable_rows.observe(request, hit_blocks)
 
         return self.create_kv_cache_blocks(new_blocks)
 
@@ -749,6 +791,8 @@ class KVCacheManager:
 
         """
         self.coordinator.free(request)
+        if self.unresumable_rows is not None:
+            self.unresumable_rows.on_request_freed(request)
 
     def remove_skipped_blocks(
         self,
@@ -782,7 +826,10 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
-        return self.coordinator.pop_blocks_for_free(request)
+        blocks = self.coordinator.pop_blocks_for_free(request)
+        if self.unresumable_rows is not None:
+            self.unresumable_rows.on_request_freed(request)
+        return blocks
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
@@ -805,6 +852,8 @@ class KVCacheManager:
         """
         if not self.coordinator.reset_prefix_cache():
             return False
+        if self.unresumable_rows is not None:
+            self.unresumable_rows.reset()
         if self.collect_stats:
             assert self.prefix_cache_stats is not None
             self.prefix_cache_stats.reset = True
@@ -904,6 +953,8 @@ class KVCacheManager:
         """
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
+            if self.unresumable_rows is not None:
+                self.unresumable_rows.observe(request, None)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]

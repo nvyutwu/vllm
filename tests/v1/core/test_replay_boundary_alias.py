@@ -107,7 +107,7 @@ class Sim:
                         dtypes=(torch.float32,),
                     ),
                     MambaManager.config(
-                        mamba_cache_mode="align",
+                        enable_prefix_caching=True,
                         num_prefill_checkpoint_blocks=int(flashkda),
                         prefill_checkpoint_alignment=16 if flashkda else None,
                     ),
