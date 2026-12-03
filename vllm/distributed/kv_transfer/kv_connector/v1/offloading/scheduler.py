@@ -247,6 +247,11 @@ class _StoreJobSink:
             _ConnectorMetricName.STORE_SKIPPED_SHORT_PARTIAL_TAIL
         )
 
+    def record_partial_tail_store(self, result: str) -> None:
+        self._scheduler._connector_stats.increase_counter(
+            _ConnectorMetricName.PARTIAL_TAIL_STORE, 1, (result,)
+        )
+
     def add_job(
         self,
         req_id: ReqId,

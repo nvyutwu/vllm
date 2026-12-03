@@ -518,6 +518,10 @@ class CPUOffloadingManager(OffloadingManager):
                     self._num_evictable_cache_chunks += 1
                     self._policy.mark_evictable(key)
                     stored_keys.append(key)
+                    self._chunk_stats.increase_counter(
+                        CPUOffloadingMetrics.CPU_CHUNK_STORES,
+                        labelvalues=(str(get_offload_group_idx(key)),),
+                    )
         else:
             for key in keys:
                 chunk = self._policy.get(key)

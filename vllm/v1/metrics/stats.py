@@ -224,6 +224,12 @@ class KVCacheEvictionEvent:
     lifetime_seconds: float
     idle_seconds: float
     reuse_gaps_seconds: tuple[float, ...]
+    # Kind of the cached block's group ("attention", "mamba", ...), or
+    # None when the block held no prefix-cache entry at eviction.
+    group_kind: str | None = None
+    # Seconds the cached block sat evictable (ref_cnt 0) before eviction: the
+    # prefix-cache residency after last use. None if uncached or never freed.
+    free_seconds: float | None = None
 
 
 @dataclass(slots=True)
@@ -285,6 +291,8 @@ class SchedulerStats:
     connector_prefix_cache_stats: PrefixCacheStats | None = None
 
     kv_cache_eviction_events: list[KVCacheEvictionEvent] = field(default_factory=list)
+    # Unsampled prefix-cache (cached block) evictions per group kind this step.
+    kv_cache_cached_evictions: dict[str, int] = field(default_factory=dict)
 
     spec_decoding_stats: SpecDecodingStats | None = None
     kv_connector_stats: dict[str, Any] | None = None
@@ -358,6 +366,10 @@ class PrefillStats:
         num_local_cached_tokens: Tokens to be prefilled from local prefix cache.
         num_external_cached_tokens: Tokens to be prefilled from external KV transfer.
         num_cache_creation_tokens: Tokens computed and written to the prefix cache.
+        num_state_rollback_tokens: Part of num_computed_tokens whose
+            attention KV was still in the local prefix cache, recomputed only
+            because no resumable recurrent (Mamba/KDA) state existed there.
+            The rest of num_computed_tokens is a true miss.
     """
 
     num_prompt_tokens: int = 0
@@ -366,13 +378,18 @@ class PrefillStats:
     num_local_cached_tokens: int = 0
     num_external_cached_tokens: int = 0
     num_cache_creation_tokens: int = 0
+    num_state_rollback_tokens: int = 0
 
     def set(
         self,
         num_prompt_tokens: int,
         num_local_cached_tokens: int,
         num_external_cached_tokens: int,
+        local_attention_hit_tokens: int = 0,
     ):
+        """`local_attention_hit_tokens`: the longest prefix any single
+        local cache group (attention on hybrid models) still holds, before it
+        is reconciled to a resumable recurrent state. 0 when unknown."""
         num_cached_tokens = num_local_cached_tokens + num_external_cached_tokens
         assert num_cached_tokens <= num_prompt_tokens
 
@@ -381,6 +398,13 @@ class PrefillStats:
         self.num_cached_tokens = num_cached_tokens
         self.num_local_cached_tokens = num_local_cached_tokens
         self.num_external_cached_tokens = num_external_cached_tokens
+        self.num_state_rollback_tokens = max(
+            0, min(local_attention_hit_tokens, num_prompt_tokens) - num_cached_tokens
+        )
+
+    @property
+    def num_true_miss_tokens(self) -> int:
+        return self.num_computed_tokens - self.num_state_rollback_tokens
 
     def finalize(self, num_cached_tokens: int) -> None:
         assert num_cached_tokens >= 0
@@ -501,15 +525,20 @@ class PromptTokenStats:
         "external_kv_transfer",
     )
 
+    # Recompute causes, partitioning ``computed``.
+    RECOMPUTE_CAUSES: tuple[str, ...] = ("true_miss", "state_rollback")
+
     computed: int = 0
     local_cache_hit: int = 0
     external_kv_transfer: int = 0
     cached_tokens: int = 0
     total: int = 0
+    state_rollback: int = 0
 
     def update_from_output(self, prefill_stats: PrefillStats) -> None:
         """Update stats from a prefill output."""
         self.computed += prefill_stats.num_computed_tokens
+        self.state_rollback += prefill_stats.num_state_rollback_tokens
         self.cached_tokens += prefill_stats.num_cached_tokens
         self.total += prefill_stats.num_prompt_tokens
 
@@ -526,6 +555,14 @@ class PromptTokenStats:
         if source not in source_map:
             raise ValueError(f"Unknown source: {source}")
         return source_map[source]
+
+    def get_by_recompute_cause(self, cause: str) -> int:
+        """Recomputed prompt tokens by cause label."""
+        if cause == "state_rollback":
+            return self.state_rollback
+        if cause == "true_miss":
+            return self.computed - self.state_rollback
+        raise ValueError(f"Unknown recompute cause: {cause}")
 
 
 class IterationStats:

@@ -128,6 +128,15 @@ class CPUOffloadingSpec(OffloadingSpec):
                 ),
                 labelnames=("ever_used",),
             ),
+            CPUOffloadingMetrics.CPU_CHUNK_STORES: OffloadingCounterMetadata(
+                documentation=(
+                    "Number of CPU chunks whose store completed, by KV cache "
+                    "group index. Capacity in chunks divided by this rate is "
+                    "the CPU-tier turnover time; the group label separates "
+                    "attention blocks from recurrent-state chunks."
+                ),
+                labelnames=("group",),
+            ),
             CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND: (
                 OffloadingHistogramMetadata(
                     documentation=(

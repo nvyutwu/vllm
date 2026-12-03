@@ -56,6 +56,17 @@ class _ConnectorMetricName:
     STORE_SKIPPED_SHORT_PARTIAL_TAIL = (
         "vllm:kv_offload_store_skipped_short_partial_tail"
     )
+    PARTIAL_TAIL_STORE = "vllm:kv_offload_partial_tail_store"
+
+
+class PartialTailStoreResult:
+    """`result` label values of vllm:kv_offload_partial_tail_store."""
+
+    STORED = "stored"
+    ALREADY_STORED = "already_stored"
+    SHORT = "skipped_short"
+    NOT_OFFLOADABLE = "skipped_not_offloadable"
+    ALLOCATION_FAILED = "allocation_failed"
 
 
 class _TransferType:
@@ -145,6 +156,17 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
             documentation=(
                 "Number of KV offload store allocation attempts that failed."
             ),
+        ),
+        _ConnectorMetricName.PARTIAL_TAIL_STORE: OffloadingCounterMetadata(
+            documentation=(
+                "Outcome of each prompt-tail (partial-tail) hand-off: the "
+                "recurrent state plus attention tail a later turn resumes "
+                "from. stored/already_stored = resumable from the CPU tier; "
+                "any skipped_* or allocation_failed = only the GPU copy "
+                "remains, so a GPU eviction forces a rollback to an older "
+                "state."
+            ),
+            labelnames=("result",),
         ),
         _ConnectorMetricName.STORE_SKIPPED_SHORT_PARTIAL_TAIL: (
             OffloadingCounterMetadata(

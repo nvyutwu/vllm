@@ -46,7 +46,10 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderDecoderCacheManager,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+from vllm.v1.core.kv_cache_metrics import (
+    KVCacheMetricsCollector,
+    kv_cache_group_kinds,
+)
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -133,6 +136,9 @@ class Scheduler(SchedulerInterface):
         if self.observability_config.kv_cache_metrics:
             self.kv_metrics_collector = KVCacheMetricsCollector(
                 self.observability_config.kv_cache_metrics_sample,
+            )
+            self.kv_metrics_collector.set_group_kinds(
+                kv_cache_group_kinds(kv_cache_config)
             )
         self.structured_output_manager = structured_output_manager
         self.is_encoder_decoder = vllm_config.model_config.is_encoder_decoder
@@ -1495,6 +1501,14 @@ class Scheduler(SchedulerInterface):
                             num_prompt_tokens=request.num_prompt_tokens,
                             num_local_cached_tokens=num_new_local_computed_tokens,
                             num_external_cached_tokens=num_external_computed_tokens,
+                            # Longest single-group local hit (attention KV on
+                            # hybrid models) before recurrent-state
+                            # reconciliation; tokens past the final hit up to
+                            # it are a state rollback, not a true miss.
+                            local_attention_hit_tokens=max(
+                                request.shared_prefix_boundary,
+                                num_new_local_computed_tokens,
+                            ),
                         )
                     self._set_kv_fetch_stage(
                         request, KV_FETCH_WAITING_TO_START if load_kv_async else None
@@ -3795,6 +3809,11 @@ class Scheduler(SchedulerInterface):
             if self.kv_metrics_collector is not None
             else []
         )
+        cached_evictions = (
+            self.kv_metrics_collector.drain_cached_evictions()
+            if self.kv_metrics_collector is not None
+            else {}
+        )
         spec_stats = spec_decoding_stats
         connector_stats_payload = (
             kv_connector_stats.to_dict() if kv_connector_stats else None
@@ -3818,6 +3837,7 @@ class Scheduler(SchedulerInterface):
             prefix_cache_stats=prefix_cache_stats,
             connector_prefix_cache_stats=connector_prefix_cache_stats,
             kv_cache_eviction_events=eviction_events,
+            kv_cache_cached_evictions=cached_evictions,
             spec_decoding_stats=spec_stats,
             kv_connector_stats=connector_stats_payload,
             cudagraph_stats=cudagraph_stats,

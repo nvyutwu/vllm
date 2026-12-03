@@ -10,6 +10,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    PartialTailStoreResult,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
@@ -164,6 +167,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             # needs its row.
             if boundary < self._config.min_partial_tail_tokens:
                 sink.record_skipped_short_partial_tail()
+                sink.record_partial_tail_store(PartialTailStoreResult.SHORT)
                 continue
             group_states = {
                 group.group_idx: state
@@ -193,6 +197,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 >= len(group_states[group.group_idx].block_ids)
                 for config_group_idx, group in enumerate(self._config.kv_group_configs)
             ):
+                sink.record_partial_tail_store(PartialTailStoreResult.NOT_OFFLOADABLE)
                 continue
             keys = [
                 req_status.register_boundary_key(group.group_idx, boundary)
@@ -210,12 +215,19 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
 
             store_output = sink.prepare_store(keys, req_status.req_context)
             if store_output is None:
+                sink.record_partial_tail_store(PartialTailStoreResult.ALLOCATION_FAILED)
                 continue
             if store_output.keys_to_retry:
                 # A hand-off is not offered again.
                 sink.record_allocation_failure()
             if not store_output.keys_to_store:
+                sink.record_partial_tail_store(
+                    PartialTailStoreResult.ALLOCATION_FAILED
+                    if store_output.keys_to_retry
+                    else PartialTailStoreResult.ALREADY_STORED
+                )
                 continue
+            sink.record_partial_tail_store(PartialTailStoreResult.STORED)
 
             for group_config, key in zip(self._config.kv_group_configs, keys):
                 if key in store_output.keys_to_store:

@@ -58,6 +58,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
+    PartialTailStoreResult,
     _ConnectorMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
@@ -722,6 +723,49 @@ def test_partial_tail_store_uses_attention_and_recurrent_cow_sources():
     assert recurrent_event.parent_block_hash == maybe_convert_block_hash(
         request.block_hashes[5]
     )
+
+
+def test_partial_tail_store_counts_each_outcome():
+    """vllm:kv_offload_partial_tail_store{result} labels every hand-off."""
+    scheduler = _make_partial_tail_scheduler()
+    _make_partial_tail_request(scheduler)
+    req_status = scheduler._req_status["req"]
+    req_status.group_states[0].block_ids[:] = [11, 12]
+    req_status.group_states[1].block_ids[:] = [0, 21]
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 99, 28)]},
+        )
+    )
+    prepare_store = _as_mock(scheduler.manager.prepare_store)
+
+    def outcome_counts() -> dict[str, int | float]:
+        reduced = scheduler._connector_stats.reduce()
+        name = _ConnectorMetricName.PARTIAL_TAIL_STORE
+        return {
+            key[len(name) + 1 :]: value
+            for key, value in reduced.items()
+            if key.startswith(name + ":")
+        }
+
+    prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+    assert len(_partial_tail_store_jobs(scheduler, output)) == 1
+    prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output([])
+    )
+    assert _partial_tail_store_jobs(scheduler, output) == {}
+    prepare_store.side_effect = lambda keys, req_context, trigger: None
+    assert _partial_tail_store_jobs(scheduler, output) == {}
+
+    assert outcome_counts() == {
+        str((PartialTailStoreResult.STORED,)): 1,
+        str((PartialTailStoreResult.ALREADY_STORED,)): 1,
+        str((PartialTailStoreResult.ALLOCATION_FAILED,)): 1,
+    }
 
 
 def test_aligned_boundary_store_uses_exact_source_with_partial_tail():

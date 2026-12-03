@@ -785,6 +785,29 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 for idx in engine_indexes
             }
 
+        # Recomputed prompt tokens split by cause
+        counter_prompt_tokens_recompute_by_cause = self._counter_cls(
+            name="vllm:prompt_tokens_recompute_by_cause",
+            documentation=(
+                "Recomputed (local_compute) prompt tokens by cause: "
+                "state_rollback = attention KV was still in the local prefix "
+                "cache but no resumable recurrent (Mamba/KDA) state existed "
+                "at that point; true_miss = everything else. Sums to "
+                'vllm:prompt_tokens_by_source{source="local_compute"}.'
+            ),
+            labelnames=labelnames + ["cause"],
+        )
+        self.counter_prompt_tokens_recompute_by_cause: dict[
+            str, dict[int, Counter]
+        ] = {}
+        for cause in PromptTokenStats.RECOMPUTE_CAUSES:
+            self.counter_prompt_tokens_recompute_by_cause[cause] = {
+                idx: counter_prompt_tokens_recompute_by_cause.labels(
+                    model_name, str(idx), cause
+                )
+                for idx in engine_indexes
+            }
+
         # Cached prompt tokens counter
         counter_prompt_tokens_cached = self._counter_cls(
             name="vllm:prompt_tokens_cached",
@@ -1107,10 +1130,40 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.histogram_kv_block_reuse_gap = create_metric_per_engine(
                 histogram_kv_block_reuse_gap, per_engine_labelvalues
             )
+
+            self.histogram_kv_block_free_age_at_evict = self._histogram_cls(
+                name="vllm:kv_block_free_age_at_evict_seconds",
+                documentation=(
+                    "Histogram of how long a cached (prefix-cache) block sat "
+                    "evictable, from its last release (ref_cnt 0) to its "
+                    "eviction, by KV cache group kind. This is the GPU prefix "
+                    "cache residency after last use. Sampled metrics "
+                    "(controlled by --kv-cache-metrics-sample)."
+                ),
+                buckets=kv_cache_residency_buckets,
+                labelnames=labelnames + ["group_kind"],
+            )
+            self.counter_kv_block_cached_evictions = self._counter_cls(
+                name="vllm:kv_block_cached_evictions",
+                documentation=(
+                    "Number of prefix-cache entries (cached blocks) evicted "
+                    "from the GPU block pool, by KV cache group kind. Not "
+                    "sampled. Pool size divided by this rate is the GPU "
+                    "prefix-cache turnover time."
+                ),
+                labelnames=labelnames + ["group_kind"],
+            )
+            # Pre-create the common kinds so the series exist from startup.
+            for labelvalues in per_engine_labelvalues.values():
+                for kind in ("attention", "mamba"):
+                    self.histogram_kv_block_free_age_at_evict.labels(*labelvalues, kind)
+                    self.counter_kv_block_cached_evictions.labels(*labelvalues, kind)
         else:
             self.histogram_kv_block_lifetime = {}
             self.histogram_kv_block_idle_before_evict = {}
             self.histogram_kv_block_reuse_gap = {}
+            self.histogram_kv_block_free_age_at_evict = None
+            self.counter_kv_block_cached_evictions = None
 
         #
         # LoRA metrics
@@ -1324,11 +1377,30 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 idle_hist = self.histogram_kv_block_idle_before_evict[engine_idx]
                 reuse_hist = self.histogram_kv_block_reuse_gap[engine_idx]
 
+                engine_labelvalues = self.per_engine_labelvalues[engine_idx]
                 for event in scheduler_stats.kv_cache_eviction_events:
                     lifetime_hist.observe(event.lifetime_seconds)
                     idle_hist.observe(event.idle_seconds)
                     for gap in event.reuse_gaps_seconds:
                         reuse_hist.observe(gap)
+                    if (
+                        event.free_seconds is not None
+                        and event.group_kind is not None
+                        and self.histogram_kv_block_free_age_at_evict is not None
+                    ):
+                        self.histogram_kv_block_free_age_at_evict.labels(
+                            *engine_labelvalues, event.group_kind
+                        ).observe(event.free_seconds)
+
+            if (
+                self.counter_kv_block_cached_evictions is not None
+                and scheduler_stats.kv_cache_cached_evictions
+            ):
+                engine_labelvalues = self.per_engine_labelvalues[engine_idx]
+                for kind, count in scheduler_stats.kv_cache_cached_evictions.items():
+                    self.counter_kv_block_cached_evictions.labels(
+                        *engine_labelvalues, kind
+                    ).inc(count)
 
             if self.gauge_lora_info is not None:
                 running_lora_adapters = ",".join(
@@ -1371,6 +1443,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         for source in PromptTokenStats.ALL_SOURCES:
             self.counter_prompt_tokens_by_source[source][engine_idx].inc(
                 pts.get_by_source(source)
+            )
+        for cause in PromptTokenStats.RECOMPUTE_CAUSES:
+            self.counter_prompt_tokens_recompute_by_cause[cause][engine_idx].inc(
+                pts.get_by_recompute_cause(cause)
             )
         self.counter_prompt_tokens_cached[engine_idx].inc(pts.cached_tokens)
         self.counter_generation_tokens[engine_idx].inc(

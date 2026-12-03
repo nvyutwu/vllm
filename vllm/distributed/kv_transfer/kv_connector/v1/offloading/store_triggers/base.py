@@ -60,6 +60,11 @@ class StoreJobSink(Protocol):
         """Count a partial-tail store skipped by min_partial_tail_tokens."""
         ...
 
+    def record_partial_tail_store(self, result: str) -> None:
+        """Count the outcome of one prompt-tail hand-off (a
+        PartialTailStoreResult value)."""
+        ...
+
 
 class StoreTriggerHandler(ABC):
     """Makes the store jobs of one StoreTrigger.

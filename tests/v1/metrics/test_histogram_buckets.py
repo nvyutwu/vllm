@@ -153,6 +153,7 @@ METRIC_FAMILIES: dict[str, str] = {
     "vllm:kv_block_lifetime_seconds": "kv_cache_residency",
     "vllm:kv_block_idle_before_evict_seconds": "kv_cache_residency",
     "vllm:kv_block_reuse_gap_seconds": "kv_cache_residency",
+    "vllm:kv_block_free_age_at_evict_seconds": "kv_cache_residency",
 }
 
 TEST_MODEL = "distilbert/distilgpt2"
