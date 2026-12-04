@@ -501,18 +501,22 @@ def test_running_request_rows_republished_when_its_state_lands(geo: Geometry):
 
 @pytest.mark.parametrize("geo", GEOMETRIES)
 def test_long_decode_rows_without_state_die_at_finish(geo: Geometry):
-    """Rows filled only by decode, above the last kept state, cannot be resumed
-    from: they are removed when the request finishes."""
+    """Rows filled only by decode stay resumable at finish when vLLM keeps the
+    decode state at the last common block boundary (#70838, sparse retention
+    with DCP): nothing is removed. Rows above the deepest state after finish
+    would be removed."""
     sim = Sim(geo)
     R = sim.R
     req = sim.request(tokens(R + 3000, 12))
     sim.prefill(req)
     sim.decode(req, tokens(2 * R, 13))
-    top = max(sim.states(req))
+    top_running = max(sim.states(req))
     mark = len(sim.events)
     sim.finish(req)
+    top = max(sim.states(req))
+    assert top > top_running, (top, top_running)
+    assert top == sim.num_full_rows(req) * R
     dead = {k for k in range(sim.num_full_rows(req)) if k * R >= top}
-    assert dead, (top, sim.num_full_rows(req))
     assert _removed_since(sim, mark) == {sim.row_hash(req, k) for k in dead}
 
 

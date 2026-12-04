@@ -448,7 +448,9 @@ def test_extension_of_running_request_copies(eagle: bool, past_block_end: bool):
     sim.decode(req_a, tokens(MLA * 3 - N_A + 100 if past_block_end else 300, seed=52))
     _, hit_e = sim.run(prompt_a + tokens(1_000, seed=53))
     # With EAGLE the FlashKDA checkpoint sits one hash unit below the tail.
-    assert hit_e == (T_A - HASH if eagle else T_A)
+    # #66234: lookahead hashes replaced the EAGLE one-hash drop, so the
+    # extension hits the whole prefix with or without a draft model.
+    assert hit_e == T_A
     sim.decode(req_a, tokens(100, seed=54))
     sim.assert_own_kv_intact(req_a)
     sim.finish(req_a)

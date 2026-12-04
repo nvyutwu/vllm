@@ -119,10 +119,10 @@ class BlockHashToBlockMap:
 
     def num_blocks(self, key: BlockHashWithGroupId) -> int:
         """Number of blocks the key maps to."""
-        blocks = self._cache.get(key)
-        if blocks is None:
-            return 0
-        return len(blocks) if isinstance(blocks, dict) else 1
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is not None:
+            return len(dup_ids)
+        return 1 if key in self._cache else 0
 
     def __len__(self) -> int:
         return len(self._cache)
