@@ -1447,7 +1447,13 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     cached blocks only in `[L - sliding_window + 1, h)`: the drafter reads
     only past the last target token, and everything from `h` on is
     recomputed.
+
+    Hits may therefore end inside a drafter block (fine-grained lookup), so a
+    drafter group neither forces scheduler-block hit alignment nor turns off
+    the replay-boundary alias.
     """
+
+    supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @dataclass(frozen=True, slots=True)
     class Params(SlidingWindowManager.Params):
@@ -1560,31 +1566,39 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        """Longest hit whose blocks in `[L - sliding_window + 1, hit)` are cached.
+        """Longest hit whose blocks in `[L - reach, hit)` are cached.
 
         `num_request_tokens` (`L`) defaults to `max_length`, which asks
         for the tail before the hit itself, like plain sliding window.
         Underestimating `L` only asks for more blocks than needed.
+
+        The hit may end inside a block (`alignment_tokens` below the block
+        size, fine-grained lookup): every hit up to `L - reach` is free, since
+        the drafter never reads below it and recomputes everything from the
+        hit on, and a longer hit stops at the last cached full block before
+        rounding down to `alignment_tokens`. The block holding a mid-block hit
+        is never returned, so allocation gives it a fresh block (no CoW); its
+        rows below the hit sit under `L - reach` and are never read.
         """
         assert isinstance(manager_config.params, DFlashSlidingWindowManager.Params)
         assert dcp_world_size == 1
-        assert alignment_tokens % block_size == 0
         block_hashes = resolve_block_hashes(
             block_hashes,
             block_pool.hash_block_size,
             block_size,
-            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
-            alignment_tokens=alignment_tokens,
+            # Lookups walk whole drafter blocks; only the hit is fine-grained.
+            supports_fine_grained_hash_lookup=False,
+            alignment_tokens=block_size,
         )
         if num_request_tokens is None:
             num_request_tokens = max_length
         max_num_blocks = max_length // block_size
         num_retained_tokens = cls.sliding_window_reach(manager_config)
-        first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
+        free_tokens = max(num_request_tokens - num_retained_tokens, 0)
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
         )
-        num_blocks = min(first_block, max_num_blocks)
+        num_blocks = min(free_tokens // block_size, max_num_blocks)
         while num_blocks < max_num_blocks and (
             cached_block := block_pool.get_cached_block(
                 block_hashes[num_blocks], kv_cache_group_ids
@@ -1593,15 +1607,11 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             for computed, cached in zip(computed_blocks, cached_block):
                 computed[num_blocks] = cached
             num_blocks += 1
-        num_blocks = (
-            num_blocks
-            * block_size
-            // alignment_tokens
-            * (alignment_tokens // block_size)
-        )
+        hit_tokens = max(num_blocks * block_size, min(free_tokens, max_length))
+        hit_tokens = hit_tokens // alignment_tokens * alignment_tokens
         for computed in computed_blocks:
-            del computed[num_blocks:]
-        return computed_blocks, num_blocks * block_size
+            del computed[hit_tokens // block_size :]
+        return computed_blocks, hit_tokens
 
     @classmethod
     def reachable_block_mask(

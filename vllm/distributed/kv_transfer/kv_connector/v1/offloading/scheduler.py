@@ -19,6 +19,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     TransferJob,
     TransferJobStatus,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    get_dflash_reach,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
 )
@@ -281,6 +284,9 @@ class OffloadingConnectorScheduler:
     # VLLM_LOG_PREFIX_LOOKUP_DETAIL: record each lookup's outcome per request.
     # A class default too, for schedulers built without __init__ (tests).
     _log_lookup_detail: bool = False
+    # Tokens before a request's end that DFlash drafter groups read; external
+    # hits stop that far from the end. Class default for the same reason.
+    _dflash_reach: int | None = None
 
     def __init__(
         self,
@@ -291,6 +297,10 @@ class OffloadingConnectorScheduler:
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
+        # DFlash drafter KV is not offloaded (`get_offloading_group_ids`), so
+        # external hits stop at `L - reach`, below which the drafter reads
+        # nothing.
+        self._dflash_reach = get_dflash_reach(kv_cache_config)
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
         }
@@ -1039,6 +1049,13 @@ class OffloadingConnectorScheduler:
         # First manager-touching hook of a step: opens the step-scoped region,
         # closed at the end of build_connector_meta.
         self._acquire_step()
+
+        if self._dflash_reach is not None:
+            limit = max(
+                request.num_tokens - self._dflash_reach - num_computed_tokens, 0
+            )
+            if max_num_new_tokens is None or max_num_new_tokens > limit:
+                max_num_new_tokens = limit
 
         req_status = self._req_status[request.request_id]
         for group_state in req_status.group_states:

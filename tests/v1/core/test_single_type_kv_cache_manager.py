@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
     make_block_hash_with_group_id,
+    partial_hash_hits_enabled,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
@@ -507,6 +508,78 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
     assert [b.block_id for b in blocks] == [
         i + 10 if i >= 8 else 0 for i in range(num_hit_blocks)
     ]
+
+
+@pytest.mark.parametrize(
+    ("cached", "max_length", "hit_length"),
+    [
+        ({8, 9}, 40, 40),  # the window before the request end is cached
+        ({8}, 40, 36),  # a missing full block ends the hit there
+        ({7, 9}, 40, 34),  # block 8 missing: the free hit ends mid-block at L - reach
+        (set(), 35, 34),  # no drafter KV needed up to L - reach
+        (set(), 33, 32),  # rounded down to the 2-token alignment
+    ],
+)
+def test_dflash_window_fine_grained_hit(cached, max_length, hit_length):
+    """With an alignment below the block size, any hit up to `L - reach` is
+    free and may end inside a block; that block is left out of the hit so
+    it is freshly allocated rather than shared."""
+    block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=32, enable_caching=True, hash_block_size=block_size
+    )
+    block_hashes = [BlockHash(str(i).encode()) for i in range(10)]
+    for i in cached:
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(block_hashes[i], 0), block_pool.blocks[i + 10]
+        )
+
+    # A 41-token request: reach = 8 - 1 = 7, so hits up to token 34 are free.
+    (blocks,), hit = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=block_hashes,
+        max_length=max_length,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=new_dflash_window_layer().manager_config,
+        alignment_tokens=2,
+        num_request_tokens=41,
+    )
+
+    assert hit == hit_length
+    # Blocks wholly below L - reach (token 34, block 8) are never looked up.
+    assert [b.block_id for b in blocks] == [
+        i + 10 if i in cached and i >= 8 else 0 for i in range(hit_length // block_size)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("draft_manager", "enabled"),
+    [(DFlashSlidingWindowManager, True), (SlidingWindowManager, False)],
+)
+def test_dflash_window_keeps_fine_grained_prefix_hits(draft_manager, enabled):
+    """A DFlash drafter group no longer forces scheduler-block hit alignment on
+    a Mamba hybrid; a plain sliding-window group still does."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    groups = [
+        new_kv_cache_group(["full"], spec),
+        new_kv_cache_group(
+            ["mamba"],
+            MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,)),
+            MambaManager.config(enable_prefix_caching=True),
+        ),
+        new_kv_cache_group(
+            ["draft"], draft_manager.layer_config(spec, sliding_window=8)
+        ),
+    ]
+    assert (
+        partial_hash_hits_enabled(
+            groups, 4, manager_classes=[g.manager_cls for g in groups]
+        )
+        is enabled
+    )
 
 
 @pytest.mark.parametrize(

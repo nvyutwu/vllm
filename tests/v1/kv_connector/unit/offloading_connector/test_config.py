@@ -16,6 +16,8 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
+    get_dflash_reach,
+    get_offloading_group_ids,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SchedulerOffloadConfig,
@@ -26,6 +28,7 @@ from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     HiSparseResidentManager,
     MambaManager,
     SlidingWindowManager,
@@ -574,6 +577,42 @@ def test_offloading_skips_scratch_group():
     assert [group.group_id for group in offloading_config.groups] == [0, 2]
     assert [group.group_idx for group in scheduler_config.kv_group_configs] == [0, 2]
     assert offloading_config.worker_kv_bytes_per_block == page_size
+
+
+def test_offloading_skips_dflash_drafter_group():
+    """DFlash drafter KV stays on GPU: external hits stop at `L - reach`, below
+    which the drafter reads nothing, so its group is neither offloaded nor
+    allowed to turn off the Mamba hybrid's partial tail."""
+    kv_cache_config = _make_mamba_hybrid_kv_cache_config()
+    assert get_dflash_reach(kv_cache_config) is None
+    kv_cache_config.kv_cache_groups.insert(
+        1,
+        make_kv_cache_group(
+            ["draft"],
+            DFlashSlidingWindowManager.layer_config(
+                _full_attention_spec(), sliding_window=32, num_speculative_tokens=2
+            ),
+        ),
+    )
+    page_size = kv_cache_config.kv_cache_groups[0].page_size_bytes
+    kv_cache_config.kv_cache_tensors = [
+        KVCacheTensor(
+            size=page_size * kv_cache_config.num_blocks,
+            layers=["full_layer", "draft", "mamba_layer"],
+            layer_stride=0,
+            block_stride=page_size,
+        )
+    ]
+    config = _make_vllm_config()
+
+    assert get_offloading_group_ids(kv_cache_config) == (0, 2)
+    assert get_dflash_reach(kv_cache_config) == 31
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    scheduler_config = SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(offloading_config), config, kv_cache_config
+    )
+    assert [group.group_id for group in offloading_config.groups] == [0, 2]
+    assert [group.group_idx for group in scheduler_config.kv_group_configs] == [0, 2]
 
 
 def test_hisparse_offloads_only_indexer_group():

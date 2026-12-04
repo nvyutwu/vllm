@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     SlidingWindowManager,
 )
@@ -37,12 +38,37 @@ if TYPE_CHECKING:
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
     if kv_cache_config.hisparse_host_num_blocks is None:
-        return kv_cache_config.prefix_cacheable_group_ids
+        # DFlash drafter KV is not offloaded: external hits are capped at
+        # `L - reach` (`get_dflash_reach`), below which the drafter reads
+        # nothing. Offloading it would only add window tails that never line
+        # up with the Mamba-aligned CPU lookup and turn off the partial tail.
+        return tuple(
+            group_id
+            for group_id in kv_cache_config.prefix_cacheable_group_ids
+            if not issubclass(
+                kv_cache_config.kv_cache_groups[group_id].manager_cls,
+                DFlashSlidingWindowManager,
+            )
+        )
     return tuple(
         group_id
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         if group.role is KVCacheGroupRole.HISPARSE_INDEXER
     )
+
+
+def get_dflash_reach(kv_cache_config: "KVCacheConfig") -> int | None:
+    """Tokens before a request's end that DFlash drafter groups read, or None.
+
+    Drafter KV is not offloaded, so an external hit must end at or below
+    `L - reach` for the drafter to find everything it reads recomputed.
+    """
+    reaches = [
+        group.manager_cls.sliding_window_reach(group.manager_config)
+        for group in kv_cache_config.kv_cache_groups
+        if issubclass(group.manager_cls, DFlashSlidingWindowManager)
+    ]
+    return max(reaches) if reaches else None
 
 
 def get_sliding_window_size_in_chunks(

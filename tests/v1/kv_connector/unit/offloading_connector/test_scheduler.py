@@ -1462,6 +1462,31 @@ def test_lookup_cap_stops_at_authoritative_prefix_boundary():
     assert scheduler._req_status["req"].partial_tail_boundary == 20
 
 
+@pytest.mark.parametrize(
+    ("dflash_reach", "max_num_new_tokens", "expected"),
+    [
+        (None, None, (28, True)),
+        (10, None, (20, True)),  # 30 tokens - reach 10
+        (10, 24, (20, True)),  # the tighter cap wins
+        (30, None, (0, False)),  # the drafter reads the whole prompt
+    ],
+)
+def test_dflash_reach_caps_external_hits(dflash_reach, max_num_new_tokens, expected):
+    """DFlash drafter KV is not offloaded, so an external hit stops at
+    `L - reach`: the drafter then reads only KV that prefill recomputes."""
+    scheduler = _make_partial_tail_scheduler()
+    scheduler._dflash_reach = dflash_reach
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert (
+        scheduler.get_num_new_matched_tokens(
+            request, 0, max_num_new_tokens=max_num_new_tokens
+        )
+        == expected
+    )
+
+
 def test_max_load_tokens_zero_skips_partial_tail_lookup():
     scheduler = _make_partial_tail_scheduler()
     request = _make_partial_tail_request(
