@@ -24,6 +24,7 @@ from cutlass import (
     BFloat16,
     Float8E4M3FN,
     Float8E8M0FNU,
+    Float32,
     Int32,
     Int64,
     Uint16,
@@ -127,8 +128,11 @@ class Sm100GemmRsAr:
         cta_group: int = 1,
         all_reduce: bool = False,
         dtype: str = "bf16",
+        addend_cols: int = 0,
     ) -> None:
         assert dtype in ("bf16", "mxfp8")
+        assert addend_cols == 0 or (all_reduce and addend_cols % 16 == 0)
+        self.addend_cols = addend_cols
         self.rank = rank
         self.num_ranks = num_ranks
         BM = 128
@@ -195,6 +199,7 @@ class Sm100GemmRsAr:
         partial_uc: cute.Tensor,
         partial_mc_ptr: cute.Pointer,
         output: cute.Tensor,
+        addend: cute.Tensor,
         flags_uc: cute.Tensor,
         flags_mc_ptr: cute.Pointer,
         peer_flag_ptr: cute.Pointer,
@@ -233,6 +238,7 @@ class Sm100GemmRsAr:
             partial_uc,
             partial_mc,
             output,
+            addend,
             flags_uc.iterator,
             flags_mc_ptr,
             peer_flags,
@@ -248,6 +254,7 @@ class Sm100GemmRsAr:
         partial_uc: cute.Tensor,
         partial_mc: cute.Tensor,
         output: cute.Tensor,
+        addend: cute.Tensor,
         flags_uc_ptr: cute.Pointer,
         flags_mc_ptr: cute.Pointer,
         peer_flags: cute.Tensor,
@@ -707,6 +714,14 @@ class Sm100GemmRsAr:
 
             WIDTH = cutlass.const_expr(16)
             partial_vecs = cute.zipped_divide(partial_uc, (1, WIDTH))
+            if cutlass.const_expr(self.addend_cols > 0):
+                # Per-rank column band [rank*addend_cols, (rank+1)*addend_cols) of
+                # the output gets addend[M, addend_cols] added before the partial
+                # is published, so the all-reduce also stitches the band in.
+                addend_vecs = cute.zipped_divide(addend, (1, WIDTH))
+                addend_atom = cute.make_copy_atom(
+                    cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=256
+                )
 
             bf16x16_atom = cute.make_copy_atom(
                 cute.nvgpu.CopyR2GOp(),
@@ -742,9 +757,25 @@ class Sm100GemmRsAr:
                         mbarrier.arrive(tmem_empty_mbar_ + tmem_stage, "cluster")
 
                     tmp = cute.make_rmem_tensor(WIDTH, BFloat16)
-                    tmp.store(regs.to(BFloat16))
-
                     global_row = bid_m * BM + tid_
+                    if cutlass.const_expr(self.addend_cols > 0):
+                        acc = cute.make_rmem_tensor(WIDTH, Float32)
+                        acc.store(regs)
+                        band_start = self.rank * self.addend_cols
+                        col = bid_n * BN + i * WIDTH
+                        if (
+                            global_row < M
+                            and col >= band_start
+                            and col < band_start + self.addend_cols
+                        ):
+                            add = cute.make_rmem_tensor(WIDTH, BFloat16)
+                            acoord = (global_row, (col - band_start) // WIDTH)
+                            cute.copy(addend_atom, addend_vecs[None, acoord], add)
+                            acc.store(acc.load() + add.load().to(Float32))
+                        tmp.store(acc.load().to(BFloat16))
+                    else:
+                        tmp.store(regs.to(BFloat16))
+
                     if global_row < M:
                         coord = (global_row, bid_n * (BN // WIDTH) + i)
                         cute.copy(bf16x16_atom, tmp, partial_vecs[None, coord])
@@ -793,6 +824,7 @@ class Sm100GemmRsAr:
         cta_group: int,
         all_reduce: bool = False,
         dtype: str = "bf16",
+        addend_cols: int = 0,
     ):
         M = cute.sym_int()
         padded_M = cute.sym_int()
@@ -849,13 +881,28 @@ class Sm100GemmRsAr:
                 assumed_align=32,
             )
         )
+        addend = (
+            make_fake_tensor(
+                BFloat16,
+                (M, addend_cols),
+                (cute.sym_int64(divisibility=16), 1),
+                assumed_align=32,
+            )
+            if addend_cols
+            else None
+        )
         flags = make_fake_tensor(Int32, (num_flags,), (1,), assumed_align=16)
         flags_mc_ptr = nullptr(Int32, cute.AddressSpace.gmem, assumed_align=16)
         peer_flag_ptr = nullptr(Int64, cute.AddressSpace.gmem, assumed_align=8)
 
         stream = make_fake_stream(use_tvm_ffi_env_stream=True)
         kernel = Sm100GemmRsAr(
-            rank, num_ranks, cta_group, all_reduce=all_reduce, dtype=dtype
+            rank,
+            num_ranks,
+            cta_group,
+            all_reduce=all_reduce,
+            dtype=dtype,
+            addend_cols=addend_cols,
         )
         return cute.compile(
             kernel,
@@ -866,6 +913,7 @@ class Sm100GemmRsAr:
             partial,
             partial_mc_ptr,
             output,
+            addend,
             flags,
             flags_mc_ptr,
             peer_flag_ptr,
@@ -912,6 +960,8 @@ class GemmRsAr:
         self.device = device
         self.all_reduce = all_reduce
         self.dtypes: set[str] = set()
+        # Set by callers that pass a column-band addend to apply().
+        self.addend_users = False
 
         self.partial = symm_mem.empty((max_M, N), dtype=torch.bfloat16, device=device)
         self.partial_handle = symm_mem.rendezvous(self.partial, group)
@@ -999,7 +1049,10 @@ class GemmRsAr:
         return x.shape[0] >= 128
 
     def apply(
-        self, x: torch.Tensor | QuantizedActivation, linear: LinearBase
+        self,
+        x: torch.Tensor | QuantizedActivation,
+        linear: LinearBase,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
             FlashInferCutedslMxfp8LinearKernel,
@@ -1078,12 +1131,23 @@ class GemmRsAr:
             valid_rows = min(max(M - self.rank * local_M, 0), local_M)
             if valid_rows < local_M:
                 output[valid_rows:].zero_()
+        addend_cols = 0
+        if addend is not None:
+            # A per-rank column band, [M, N / world_size], added to this rank's
+            # partial before the all-reduce (all-reduce mode only).
+            assert self.all_reduce
+            addend_cols = N // self.world_size
+            assert N % self.world_size == 0 and addend_cols % 16 == 0
+            assert addend.shape == (M, addend_cols)
+            assert addend.dtype == torch.bfloat16 and addend.is_contiguous()
+            assert addend.device == self.device
         compiled = Sm100GemmRsAr.compile(
             self.rank,
             self.world_size,
             cta_group,
             self.all_reduce,
             dtype=dtype,
+            addend_cols=addend_cols,
         )
         compiled(
             x,
@@ -1093,6 +1157,7 @@ class GemmRsAr:
             self.partial[:padded_M],
             self.partial_mc_ptr,
             output,
+            addend,
             self.flags,
             self.flags_mc_ptr,
             self.peer_flag_ptr,
@@ -1184,16 +1249,21 @@ def warmup_gemm_rs_ar() -> int:
     if _gemm_rs_ar is None:
         return 0
 
+    addend_variants = [0]
+    if _gemm_rs_ar.all_reduce and _gemm_rs_ar.addend_users:
+        addend_variants.append(_gemm_rs_ar.N // _gemm_rs_ar.world_size)
     for dtype in sorted(_gemm_rs_ar.dtypes):
         for cta_group in (1, 2):
-            Sm100GemmRsAr.compile(
-                _gemm_rs_ar.rank,
-                _gemm_rs_ar.world_size,
-                cta_group,
-                _gemm_rs_ar.all_reduce,
-                dtype=dtype,
-            )
-    return 2 * len(_gemm_rs_ar.dtypes)
+            for addend_cols in addend_variants:
+                Sm100GemmRsAr.compile(
+                    _gemm_rs_ar.rank,
+                    _gemm_rs_ar.world_size,
+                    cta_group,
+                    _gemm_rs_ar.all_reduce,
+                    dtype=dtype,
+                    addend_cols=addend_cols,
+                )
+    return 2 * len(_gemm_rs_ar.dtypes) * len(addend_variants)
 
 
 def get_gemm_rs_ar() -> GemmRsAr:

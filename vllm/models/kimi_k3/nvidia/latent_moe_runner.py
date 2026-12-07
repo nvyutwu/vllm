@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from enum import IntEnum
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -24,6 +25,9 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
+
+if TYPE_CHECKING:
+    from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
 
 logger = init_logger(__name__)
 
@@ -85,6 +89,9 @@ class LatentMoERunner(MoERunner):
         # Overlap the shared-expert all-reduce with the tier-1 up-projection.
         self._shared_ar_events = (torch.cuda.Event(), torch.cuda.Event())
         use_fused_path = self._use_fused_path()
+        self._tail_gemm_ar: GemmRsAr | None = None
+        if use_fused_path and os.environ.get("VLLM_K3_MOE_TAIL_GEMM_AR", "0") == "1":
+            self._bind_tail_gemm_ar()
         if (
             self.enable_k3_latent_moe_tail_fusion
             and use_fused_path
@@ -223,6 +230,76 @@ class LatentMoERunner(MoERunner):
             return LatentTailTier.ALLREDUCE_OVERLAP
         # tier 2
         return LatentTailTier.COLUMN_PARALLEL
+
+    def _bind_tail_gemm_ar(self) -> None:
+        """Tier 2 with GEMM-AR: the shared-expert down_proj, the routed
+        column-band and the final all-reduce run as one GEMM-AR launch.
+
+        The shared expert defers its down_proj exactly when this runner will
+        take tier 2, so the shared output carries the down_proj input instead.
+        """
+        from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
+            get_gemm_rs_ar,
+        )
+
+        try:
+            gemm_ar = get_gemm_rs_ar()
+        except Exception:  # not initialized (flag off or unsupported topology)
+            return
+        mlp = self._shared_experts._layer if self._shared_experts else None
+        if (
+            gemm_ar is None
+            or not gemm_ar.all_reduce
+            or mlp is None
+            or getattr(mlp, "shard_sequence_parallel", True)
+            or not gemm_ar.can_run(mlp.down_proj)
+        ):
+            logger.warning_once("K3 MoE tail GEMM-AR requested but unavailable.")
+            return
+        self._tail_gemm_ar = gemm_ar
+        gemm_ar.addend_users = True
+        mlp.defer_down_proj = self._takes_column_parallel_tier
+        logger.info_once("K3 latent-MoE tier 2 uses the fused GEMM-AR tail.")
+
+    def _takes_column_parallel_tier(self, num_tokens: int) -> bool:
+        if self.enable_k3_latent_moe_tail_fusion and (
+            0 < num_tokens <= self._k3_latent_moe_tail_op.contract.max_num_tokens
+        ):
+            return False
+        if (
+            num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            and not envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
+        ):
+            return False
+        assert self._tail_gemm_ar is not None
+        return num_tokens >= 128 and num_tokens <= self._tail_gemm_ar.max_M
+
+    def _gemm_ar_column_parallel_tail(
+        self,
+        fused_output: torch.Tensor,
+        shared_output: torch.Tensor,
+        trunc_size: int | None,
+    ) -> torch.Tensor:
+        """Tier 2 via GEMM-AR. `shared_output[:, :K]` holds the shared
+        expert's down_proj input (see `KimiMLP.defer_down_proj`)."""
+        transform = self.routed_output_transform
+        assert transform is not None and self._tail_gemm_ar is not None
+        if transform.norm is not None:
+            latent = self.allreduce_norm_latent_out(fused_output, transform.norm)
+        else:
+            latent = tensor_model_parallel_all_reduce(fused_output)
+        weight = transform.up_proj.weight
+        shard_size = weight.shape[0] // self.moe_config.tp_size
+        shard_start = get_tensor_model_parallel_rank() * shard_size
+        band = torch.mm(latent, weight.narrow(0, shard_start, shard_size).t())
+        assert self._shared_experts is not None
+        mlp = self._shared_experts._layer
+        k = mlp.down_proj.weight.shape[1]
+        inter = shared_output[:, :k].contiguous()
+        result = self._tail_gemm_ar.apply(inter, mlp.down_proj, addend=band)
+        return self._maybe_reduce_final_output(
+            result, trunc_size, output_is_reduced=True
+        )
 
     def _small_batch_tail(
         self,
@@ -388,6 +465,10 @@ class LatentMoERunner(MoERunner):
             latent_tail = self._small_batch_tail
         elif tier is LatentTailTier.ALLREDUCE_OVERLAP:
             latent_tail = self._overlap_allreduce_tail
+        elif self._tail_gemm_ar is not None and self._takes_column_parallel_tier(
+            fused_output.shape[0]
+        ):
+            latent_tail = self._gemm_ar_column_parallel_tail
         else:
             latent_tail = self._shard_up_proj_tail
 

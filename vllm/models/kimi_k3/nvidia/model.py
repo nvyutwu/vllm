@@ -291,7 +291,19 @@ class KimiMLP(nn.Module):
                 "Only silu and situ are supported."
             )
 
+    # Set by LatentMoERunner when tier 2 runs the down_proj itself (fused
+    # GEMM-AR): returns True for the token counts whose down_proj it defers.
+    defer_down_proj = None
+
     def forward(self, x):
+        if self.defer_down_proj is not None and self.defer_down_proj(x.shape[0]):
+            gate_up, _ = self.gate_up_proj(x)
+            inter = self.act_fn(gate_up)
+            # Keep the [M, hidden] contract of the shared-expert output; the
+            # runner reads the down_proj input back from the leading columns.
+            carrier = inter.new_empty(x.shape[0], self.down_proj.output_size)
+            carrier[:, : inter.shape[1]].copy_(inter)
+            return carrier
         if self.shard_sequence_parallel:
             # Each rank holds a weight shard but only its own tokens, so it
             # cannot finish those tokens alone: gather the full token set,
