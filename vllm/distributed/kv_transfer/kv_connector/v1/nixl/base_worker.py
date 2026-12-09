@@ -1142,6 +1142,7 @@ class NixlBaseConnectorWorker:
         # dst handles. A PP=1 remote is a single stage 0.
         self._remote_stages: dict[EngineId, dict[int, _RemoteStage]] = {}
         self._registered_descs: list[Any] = []
+        self._reg_row_stride = 0
         self._kv_unregistered = False
 
         # In progress transfers.
@@ -2135,6 +2136,13 @@ class NixlBaseConnectorWorker:
                 "Mixed-device KV registration is only supported for MLA "
                 "models without Mamba layers."
             )
+        row_strides = set(reg_row_stride.values())
+        if envs.VLLM_NIXL_MAX_REG_BYTES > 0 and len(row_strides) > 1:
+            raise ValueError(
+                "VLLM_NIXL_MAX_REG_BYTES needs one block row stride across KV "
+                f"storages, got {sorted(row_strides)}"
+            )
+        self._reg_row_stride = max(row_strides, default=0)
         for mem_type in sorted(set(region_mem_types)):
             if mem_type == "DRAM" and self._skip_dram_xfer:
                 continue
@@ -2400,6 +2408,39 @@ class NixlBaseConnectorWorker:
 
         return self._pack_strided_descs(strided_descs)
 
+    def _split_at_registrations(self, descs: np.ndarray, mem_type: str) -> np.ndarray:
+        """Cut strided descs at the registration pieces of _split_registration.
+
+        A strided desc must lie in one registered region. Pieces hold
+        `cap // row` whole block rows counted from the storage start, and both
+        peers register the same geometry, so a desc whose first element is in
+        row 0 splits by element index alone. Element order is unchanged, so flat
+        desc ids stay valid.
+        """
+        cap = envs.VLLM_NIXL_MAX_REG_BYTES
+        row = self._reg_row_stride
+        if cap <= 0 or row <= 0 or row > cap or mem_type == "DRAM" or len(descs) == 0:
+            return descs
+        rows_per_piece = cap // row
+        out: list[tuple[int, int, int, int, int]] = []
+        for addr, length, dev, stride, count in descs.tolist():
+            if count <= 1 or stride * (count - 1) + length <= row:
+                out.append((addr, length, dev, stride, count))
+                continue
+            if stride % row == 0 and rows_per_piece % (stride // row) == 0:
+                per = rows_per_piece // (stride // row)
+            elif row % stride == 0:
+                per = rows_per_piece * (row // stride)
+            else:
+                raise ValueError(
+                    f"strided desc stride {stride} does not tile block row {row}"
+                )
+            for k in range(0, count, per):
+                out.append(
+                    (addr + k * stride, length, dev, stride, min(per, count - k))
+                )
+        return np.array(out, dtype=np.uint64).reshape(-1, 5)
+
     @staticmethod
     def _pack_strided_descs(
         strided_descs: list[tuple[int, int, int, int, int]],
@@ -2605,14 +2646,18 @@ class NixlBaseConnectorWorker:
                 )
             device_handle = self.nixl_wrapper.prep_xfer_dlist(
                 "NIXL_INIT_AGENT",
-                blocks_data[~strided_is_dram],
+                self._split_at_registrations(
+                    blocks_data[~strided_is_dram], self.nixl_memory_type
+                ),
                 mem_type=self.nixl_memory_type,
             )
             return device_handle, blocks_data
 
         # NIXL_INIT_AGENT to be used for preparations of local descs.
         handle = self.nixl_wrapper.prep_xfer_dlist(
-            "NIXL_INIT_AGENT", blocks_data, mem_type=self.region_mem_types[0]
+            "NIXL_INIT_AGENT",
+            self._split_at_registrations(blocks_data, self.region_mem_types[0]),
+            mem_type=self.region_mem_types[0],
         )
         return handle, blocks_data
 
@@ -2886,7 +2931,9 @@ class NixlBaseConnectorWorker:
                     self._dram_src_handles_by_tp_ratio[split_key].append(dram_handle)
                     handle_data = handle_data[~strided_is_dram]
                 handle = self.nixl_wrapper.prep_xfer_dlist(
-                    "NIXL_INIT_AGENT", handle_data, mem_type=self.nixl_memory_type
+                    "NIXL_INIT_AGENT",
+                    self._split_at_registrations(handle_data, self.nixl_memory_type),
+                    mem_type=self.nixl_memory_type,
                 )
                 self.src_xfer_handles_by_tp_ratio[split_key].append(handle)
 
@@ -2928,8 +2975,11 @@ class NixlBaseConnectorWorker:
             raise NotImplementedError(
                 "NIXL pull does not yet support a mixed-memory producer"
             )
+        remote_mem_type = remote_mem_types.pop()
         stage.xfer_side_handles[remote_tp_rank] = self.nixl_wrapper.prep_xfer_dlist(
-            remote_agent_name, blocks_data, mem_type=remote_mem_types.pop()
+            remote_agent_name,
+            self._split_at_registrations(blocks_data, remote_mem_type),
+            mem_type=remote_mem_type,
         )
 
         return remote_agent_name
