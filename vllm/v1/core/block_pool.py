@@ -1399,6 +1399,13 @@ _RHDIAG_KV_LAYOUT_SEEN: set[str] = set()
 
 def rhdiag_sample_kv_layers(layer_names: Sequence[str]) -> list[tuple[int, str]]:
     """RH_DIAG_KV_LAYERS evenly spaced layers of a group, first and last incl."""
+    attn = [(i, n) for i, n in enumerate(layer_names) if n.endswith("self_attn.attn")]
+    if attn:
+        # Packed DSA rows: only the MLA pages are block-indexed like the
+        # scheduler's ids (indexer and draft views use 64-slot blocks).
+        k = max(1, min(len(attn), RHDIAG_KV_LAYERS))
+        idx = sorted({round(i * (len(attn) - 1) / max(1, k - 1)) for i in range(k)})
+        return [attn[i] for i in idx]
     n = len(layer_names)
     if n == 0:
         return []

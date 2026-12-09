@@ -3538,6 +3538,8 @@ class NixlBaseConnectorWorker:
         to track which workers are done.
         """
         assert self.transfer_topo is not None
+        if RHDIAG_RECV_FINITE:
+            self._rhdiag_kv_recheck()
         done_sending = self._get_new_notifs()
         done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
         if newly_failed:
@@ -3716,6 +3718,45 @@ class NixlBaseConnectorWorker:
         if rhdiag_log_this_rank():
             rhdiag_emit("poison_recv", req=req_id, rank=rhdiag_rank(), blocks=poisoned)
 
+    def _rhdiag_kv_snapshot(self, groups: dict[int, list[int]]) -> dict[str, Any]:
+        kv: dict[str, Any] = {}
+        for g, ids in groups.items():
+            ids = sorted({ids[0], ids[-1]})
+            names = self.kv_cache_config.transfer_groups[g].layer_names
+            for li, name in rhdiag_sample_kv_layers(names):
+                kv[f"g{g}/l{li}"] = rhdiag_kv_chunk_stats(
+                    rhdiag_layer_tensors(self.vllm_config, name), ids, name
+                )
+        return kv
+
+    def _rhdiag_kv_recheck(self) -> None:
+        """RH_DIAG_RECV_FINITE: re-checksum received attention blocks on each
+        poll after DONE, up to 8 polls, and log when they change."""
+        pending = getattr(self, "_rhdiag_kv_pending", None)
+        if pending is None:
+            self._rhdiag_kv_pending: dict[str, list[Any]] = {}
+            return
+        if not pending or not rhdiag_log_this_rank():
+            return
+        for req_id in list(pending):
+            groups, first, t0, n = pending[req_id]
+            n += 1
+            kv = self._rhdiag_kv_snapshot(groups)
+            changed = kv != first
+            if changed or n >= 8:
+                rhdiag_emit(
+                    "recv_kv_recheck",
+                    req=req_id,
+                    rank=rhdiag_rank(),
+                    polls=n,
+                    dt_ms=round(1000 * (time.monotonic() - t0), 3),
+                    changed=changed,
+                    kv=kv,
+                )
+                del pending[req_id]
+            else:
+                pending[req_id][3] = n
+
     def _rhdiag_recv_done(self, done: list[tuple[str, Any, bool]]) -> None:
         if not rhdiag_log_this_rank():
             return
@@ -3755,6 +3796,20 @@ class NixlBaseConnectorWorker:
                 rec["state"] = ssm
                 rec["kv"] = kv
                 rhdiag_emit("recv_state", **rec)
+                if kv:
+                    # Re-check the attention blocks on later polls: does the
+                    # received data change after the transfer reported DONE?
+                    self._rhdiag_kv_pending[req_id] = [
+                        {
+                            g: [int(b) for b in ids if int(b) > 0]
+                            for g, ids in enumerate(meta.local_physical_block_ids)
+                            if not self._rhdiag_is_ssm(g)
+                            and any(int(b) > 0 for b in ids)
+                        },
+                        kv,
+                        time.monotonic(),
+                        0,
+                    ]
             else:
                 rhdiag_emit("nixl_recv_done", **rec)
 

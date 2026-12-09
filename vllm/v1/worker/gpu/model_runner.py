@@ -2839,6 +2839,13 @@ class _RhDiagWorker:
             row = [list(map(int, g)) for g in nr.block_ids]
             self.rows[nr.req_id] = row
             self.nct[nr.req_id] = int(nr.num_computed_tokens)
+            if (
+                RHDIAG_RECV_FINITE
+                and self.log
+                and not self.is_producer
+                and int(nr.num_computed_tokens) > 0
+            ):
+                self._first_fwd_kv(nr.req_id, row, wstep)
             for gid, ids in enumerate(row):
                 start = self._fresh_start(gid, int(nr.num_computed_tokens))
                 fresh.append((nr.req_id, gid, [b for b in ids[start:] if b > 0]))
@@ -2930,6 +2937,22 @@ class _RhDiagWorker:
                     nct=self.nct.get(req_id),
                     blocks=rows,
                 )
+
+    def _first_fwd_kv(self, req_id: str, row: list[list[int]], wstep: int) -> None:
+        """Consumer side: attention KV chunk checksums of a loaded request's
+        first and last blocks right before its first forward (same fields as
+        `recv_state` kv)."""
+        kv: dict[str, Any] = {}
+        for gid, (is_mamba, _, _) in enumerate(self._groups()):
+            ids = [b for b in row[gid] if b > 0]
+            if is_mamba or not ids:
+                continue
+            ids = sorted({ids[0], ids[-1]})
+            for li, name in rhdiag_sample_kv_layers(self._layer_names(gid)):
+                kv[f"g{gid}/l{li}"] = rhdiag_kv_chunk_stats(
+                    rhdiag_layer_tensors(self.r.vllm_config, name), ids, name
+                )
+        rhdiag_emit("first_fwd_kv", wstep=wstep, rank=rhdiag_rank(), req=req_id, kv=kv)
 
     def _send_state(self, req_id: str, wstep: int) -> None:
         """Producer side: checksums of a finished request's blocks, same fields
