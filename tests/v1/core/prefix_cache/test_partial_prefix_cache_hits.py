@@ -2880,3 +2880,51 @@ def test_checkpoint_reservation_matches_worker(
         request.num_computed_tokens = end
         manager.new_step_starts()
         start = end
+
+
+def test_same_step_sibling_does_not_cow_from_fresh_cow_destination():
+    """Under DCP the attention block spans several Mamba blocks. Two requests
+    sharing a prompt are admitted in one step; the first CoWs an older
+    partial tail into a fresh block and caches its own tail key on it. The
+    second must not CoW from that fresh block in the same step."""
+    manager = make_full_mamba_manager(
+        dcp_world_size=8,
+        hash_block_size=2,
+        full_block_size=4,
+        mamba_block_size=4,
+        num_blocks=64,
+    )
+    base = list(range(100, 113))
+    tail = list(range(500, 510))
+
+    manager.new_step_starts()
+    donor = make_request("donor", base, 2, sha256)
+    blocks, num_computed, _ = manager.get_computed_blocks(donor)
+    assert manager.allocate_slots(donor, 12, num_computed, blocks) is not None
+    donor.num_computed_tokens = 12
+    manager.take_kv_cache_block_copies()
+    manager.new_step_starts()
+    assert manager.allocate_slots(donor, 1) is not None
+    donor.num_computed_tokens = 13
+    manager.take_kv_cache_block_copies()
+    manager.free(donor)
+
+    manager.new_step_starts()
+    first = make_request("first", base + tail, 2, sha256)
+    second = make_request("second", base + tail, 2, sha256)
+    blocks, num_computed, _ = manager.get_computed_blocks(first)
+    assert num_computed == 12
+    assert manager.allocate_slots(first, 11, num_computed, blocks) is not None
+    blocks, num_computed, _ = manager.get_computed_blocks(second)
+    assert num_computed == 12
+    assert manager.allocate_slots(second, 11, num_computed, blocks) is None
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert len(copies) == 1
+    (first_copy,) = copies
+
+    manager.block_pool.free_blocks(retained)
+    manager.new_step_starts()
+    blocks, num_computed, _ = manager.get_computed_blocks(second)
+    assert manager.allocate_slots(second, 11, num_computed, blocks) is not None
+    (second_copy,) = manager.take_kv_cache_block_copies()[0]
+    assert second_copy.src_block_id == first_copy.dst_block_id

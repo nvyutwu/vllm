@@ -188,6 +188,10 @@ class BlockPool:
         # Keys registered without a KV event (engine-local lookup aliases), by
         # block id; their removal emits no event either.
         self.silent_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        # Block IDs handed out by get_new_blocks since the scheduler step
+        # started. A CoW source among them is filled only by this step's
+        # copies or forward, so a same-step partial hit on it must wait.
+        self.blocks_allocated_this_step: set[int] = set()
         # `--publish-unresumable-removals`: told about newly cached keys and
         # real evictions (reuse by `get_new_blocks`, `evict_blocks`).
         self.cached_block_listener: CachedBlockListener | None = None
@@ -844,6 +848,7 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        self.blocks_allocated_this_step.update(block.block_id for block in ret)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)

@@ -1017,6 +1017,40 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
     tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
 
 
+def _chained_copy_rounds(indices: np.ndarray) -> list[np.ndarray]:
+    """Split `[num_copies, 2]` (src, dst) copies into rounds in which no
+    destination is also a source, ordered so a copy reading a block runs after
+    the copy that writes it."""
+    rounds: list[np.ndarray] = []
+    remaining = indices
+    while len(remaining):
+        ready = ~np.isin(remaining[:, 0], remaining[:, 1])
+        if not ready.any():
+            raise RuntimeError(f"Cyclic block copies: {remaining.tolist()}")
+        rounds.append(remaining[ready])
+        remaining = remaining[~ready]
+    return rounds
+
+
+def _copy_block_views_cuda(
+    block_views: list[torch.Tensor], block_ids: np.ndarray, device: torch.device
+) -> None:
+    runs = np.concatenate(
+        [_block_copy_runs(blocks, block_ids) for blocks in block_views], axis=1
+    )
+    # Copy in the widest word that divides every address and size.
+    bits = int(np.bitwise_or.reduce(runs, axis=None))
+    word_bytes = min(8, bits & -bits)
+    runs[2] //= word_bytes
+    block = 4096
+    _copy_runs_kernel[(runs.shape[1], triton.cdiv(int(runs[2].max()), block))](
+        async_tensor_h2d(runs, device=device),
+        runs.shape[1],
+        WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes],
+        BLOCK=block,
+    )
+
+
 def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
@@ -1073,31 +1107,30 @@ def copy_kv_cache_blocks_inplace(
     if not block_views:
         return
     device = block_views[0].device
-    block_ids = indices_np.T
-    # Copy GPU blocks directly in one kernel: gathering the sources into a
-    # temporary can take GiBs. The kernel copies runs concurrently, which is
-    # safe because copy-on-write destinations are freshly allocated blocks.
-    if device.type == "cuda":
-        assert not np.intersect1d(*block_ids).size, "Chained block copies"
-        runs = np.concatenate(
-            [_block_copy_runs(blocks, block_ids) for blocks in block_views], axis=1
+    # Copy-on-write destinations are freshly allocated, so the scheduler should
+    # never chain copies. If it does, apply them in dependency order instead
+    # of failing the engine: a block is read only after its own copy landed.
+    rounds = [indices_np]
+    chained = np.intersect1d(indices_np[:, 0], indices_np[:, 1])
+    if chained.size:
+        rounds = _chained_copy_rounds(indices_np)
+        logger.warning(
+            "Chained KV block copies (blocks %s); applying %d copies in %d "
+            "dependency-ordered rounds",
+            chained[:16].tolist(),
+            len(indices_np),
+            len(rounds),
         )
-        # Copy in the widest word that divides every address and size.
-        bits = int(np.bitwise_or.reduce(runs, axis=None))
-        word_bytes = min(8, bits & -bits)
-        runs[2] //= word_bytes
-        block = 4096
-        _copy_runs_kernel[(runs.shape[1], triton.cdiv(int(runs[2].max()), block))](
-            async_tensor_h2d(runs, device=device),
-            runs.shape[1],
-            WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes],
-            BLOCK=block,
-        )
-        return
-
-    src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
-    for blocks in block_views:
-        blocks[dst] = blocks[src]
+    for round_indices in rounds:
+        # Copy GPU blocks directly in one kernel: gathering the sources into a
+        # temporary can take GiBs. Runs within a round copy concurrently,
+        # which is safe because no destination in a round is also a source.
+        if device.type == "cuda":
+            _copy_block_views_cuda(block_views, round_indices.T, device)
+            continue
+        src, dst = async_tensor_h2d(round_indices, device=device).unbind(dim=1)
+        for blocks in block_views:
+            blocks[dst] = blocks[src]
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

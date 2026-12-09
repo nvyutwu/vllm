@@ -1540,6 +1540,8 @@ def test_hisparse_import_capacity_includes_hits_and_cow(
     hit = host_pool.get_new_blocks(1)[0]
     if evictable:
         host_pool.free_blocks([hit])
+    # The hit comes from an earlier step.
+    host_pool.blocks_allocated_this_step.clear()
     assert host_pool.get_num_free_blocks() == free_blocks
     assert coordinator.host_manager is not None
     assert (

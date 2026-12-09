@@ -1100,4 +1100,5 @@ class KVCacheManager:
 
     def new_step_starts(self) -> None:
         """Notify the coordinator that a new step is starting."""
+        self.block_pool.blocks_allocated_this_step.clear()
         self.coordinator.new_step_starts()

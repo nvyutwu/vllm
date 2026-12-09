@@ -288,6 +288,26 @@ class SingleTypeKVCacheManager(ABC):
             == num_local_computed_tokens
         )
 
+    def _partial_hit_source_allocated_this_step(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        """Whether a partial local hit would CoW from a block allocated in the
+        current scheduler step."""
+        if not new_computed_blocks or not self._has_partial_local_hit(
+            new_computed_blocks, num_local_computed_tokens
+        ):
+            return False
+        block_idx = num_local_computed_tokens // self.block_size
+        if block_idx >= len(new_computed_blocks):
+            return False
+        source = new_computed_blocks[block_idx]
+        return (
+            not source.is_null
+            and source.block_id in self.block_pool.blocks_allocated_this_step
+        )
+
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
         """Return a reservation, or None to use the allocation-based admission check."""
         return None
@@ -330,6 +350,15 @@ class SingleTypeKVCacheManager(ABC):
             The number of blocks to allocate.
 
         """
+        if self._partial_hit_source_allocated_this_step(
+            new_computed_blocks, num_local_computed_tokens
+        ):
+            # The shared tail was allocated this step (e.g. another request's
+            # CoW destination, cached at schedule time): its rows are written
+            # only by this step's copies and forward, after the CoW copy that
+            # would read them. Defer the request to the next step, like
+            # Mamba's `cached_blocks_this_step`.
+            return self.block_pool.num_gpu_blocks + 1
         num_required_blocks = cdiv(num_tokens, self.block_size)
         if apply_admission_cap and self.max_admission_blocks_per_request is not None:
             # Recycling-aware specs (SWA, chunked-local) cap the per-request

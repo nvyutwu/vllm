@@ -578,6 +578,43 @@ def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():
     assert (backing[9] == -1).all()
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="needs a GPU"
+            ),
+        ),
+    ],
+)
+def test_chained_block_copies_apply_in_dependency_order(device):
+    cache = torch.arange(6 * 4, dtype=torch.float32, device=device).reshape(6, 4)
+    expected = cache.clone()
+    # 0 -> 2 must land before 2 -> 4, and 4 -> 5 after that.
+    expected[2] = expected[0]
+    expected[4] = expected[0]
+    expected[5] = expected[0]
+    expected[3] = expected[1]
+
+    copy_kv_cache_blocks_inplace(
+        [cache],
+        num_blocks=6,
+        kv_cache_block_copies=[
+            KVCacheBlockCopy(4, 5),
+            KVCacheBlockCopy(2, 4),
+            KVCacheBlockCopy(0, 2),
+            KVCacheBlockCopy(1, 3),
+        ],
+    )
+    if device == "cuda":
+        torch.accelerator.synchronize()
+
+    torch.testing.assert_close(cache, expected)
+
+
 def test_bind_kv_cache_keeps_scheduler_block_views_for_runner():
     """Block copies index scheduler blocks, so the runner keeps the unmapped
     views while a packed layer is bound with kernel blocks."""
