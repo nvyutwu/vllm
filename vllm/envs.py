@@ -216,6 +216,7 @@ if TYPE_CHECKING:
     VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES: bool = True
     VLLM_DCP_Q_REPLICATE: bool = False
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
+    VLLM_NIXL_MAX_REG_BYTES: int = 0
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
     VLLM_DEEP_GEMM_WARMUP: Literal[
@@ -2442,6 +2443,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Direct DCP ops default on when applicable. Set to 1 to bypass feature
     # heuristics (but not topology safety), or 0 to disable.
+    "VLLM_NIXL_MAX_REG_BYTES": lambda: int(os.getenv("VLLM_NIXL_MAX_REG_BYTES", "0")),
     "VLLM_USE_DIRECT_DCP_A2A": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_A2A")
     ),

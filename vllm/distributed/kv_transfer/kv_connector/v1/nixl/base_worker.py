@@ -23,6 +23,7 @@ import regex as re
 import torch
 import zmq
 
+import vllm.envs as envs
 from vllm.config import get_layers_from_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
@@ -191,6 +192,23 @@ def _splits_kernel_rows(
 # Max slack (s) kept before a remote lease deadline when heartbeating or reading:
 # absorbs clock-offset estimation error and notification/read latency.
 _KV_BLOCKS_EXPIRY_SAFETY_MARGIN = 5.0
+
+
+def _split_registration(start: int, end: int, row_stride: int) -> list[tuple[int, int]]:
+    """Pieces of [start, end) to register as separate memory regions.
+
+    VLLM_NIXL_MAX_REG_BYTES > 0 caps each piece, cut at multiples of the
+    storage's block row stride so a transfer descriptor (one page of one row)
+    never spans two registrations. Large single registrations of GPU memory
+    were observed to drop RDMA data beyond the first 4 GiB on some RoCE
+    SR-IOV paths while still completing.
+    """
+    cap = envs.VLLM_NIXL_MAX_REG_BYTES
+    length = end - start
+    if cap <= 0 or length <= cap or row_stride <= 0 or row_stride > cap:
+        return [(start, length)]
+    piece = (cap // row_stride) * row_stride
+    return [(off, min(piece, end - off)) for off in range(start, end, piece)]
 
 
 @dataclass(slots=True)
@@ -1782,6 +1800,7 @@ class NixlBaseConnectorWorker:
         )
 
         registration_ranges: dict[tuple[int, str], tuple[int, int, int]] = {}
+        reg_row_stride: dict[tuple[int, str], int] = {}
         region_mem_types: list[str] = []
         seen_base_addresses: list[int] = []
         seen_region_keys: list[tuple[int, int]] = []
@@ -2008,6 +2027,13 @@ class NixlBaseConnectorWorker:
                         for segment_idx in range(num_segments)
                     ]
 
+            if not is_host_resident:
+                # Row stride of the storage: registration pieces split at its
+                # multiples, so no block descriptor spans two registrations.
+                reg_row_stride[storage_key] = max(
+                    reg_row_stride.get(storage_key, 0),
+                    max(stride for _, _, stride in region_specs),
+                )
             for base_addr, block_len, block_stride in region_specs:
                 # Overlaid groups can page the same bytes with different page
                 # sizes (DSv4.1 SWA, indexer and compressor caches), so views at
@@ -2112,15 +2138,16 @@ class NixlBaseConnectorWorker:
         for mem_type in sorted(set(region_mem_types)):
             if mem_type == "DRAM" and self._skip_dram_xfer:
                 continue
-            ranges_for_mem_type = [
-                (start, end - start, device_id, "")
-                for (_, cache_mem_type), (
-                    start,
-                    end,
-                    device_id,
-                ) in registration_ranges.items()
-                if cache_mem_type == mem_type
-            ]
+            ranges_for_mem_type: list[tuple[int, int, int, str]] = []
+            for key, (start, end, device_id) in registration_ranges.items():
+                if key[1] != mem_type:
+                    continue
+                ranges_for_mem_type.extend(
+                    (piece_start, piece_len, device_id, "")
+                    for piece_start, piece_len in _split_registration(
+                        start, end, reg_row_stride.get(key, 0)
+                    )
+                )
             descs = self.nixl_wrapper.get_reg_descs(ranges_for_mem_type, mem_type)
             self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
             self._registered_descs.append(descs)
