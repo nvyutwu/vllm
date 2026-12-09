@@ -95,11 +95,13 @@ from vllm.v1.core.block_pool import (
     RHDIAG_WSTEP,
     rhdiag_block_stats,
     rhdiag_emit,
+    rhdiag_kv_chunk_stats,
     rhdiag_layer_nan_bufs,
     rhdiag_layer_tensors,
     rhdiag_log_this_rank,
     rhdiag_poison_blocks,
     rhdiag_rank,
+    rhdiag_sample_kv_layers,
     rhdiag_sample_layers,
     rhdiag_sync_ok,
 )
@@ -2940,8 +2942,13 @@ class _RhDiagWorker:
                 continue
             if not is_mamba:
                 ids = sorted({ids[0], ids[-1]})
+                for li, name in rhdiag_sample_kv_layers(self._layer_names(gid)):
+                    kv[f"g{gid}/l{li}"] = rhdiag_kv_chunk_stats(
+                        rhdiag_layer_tensors(self.r.vllm_config, name), ids, name
+                    )
+                continue
             for li, name in rhdiag_sample_layers(self._layer_names(gid)):
-                (ssm if is_mamba else kv)[f"g{gid}/l{li}"] = rhdiag_block_stats(
+                ssm[f"g{gid}/l{li}"] = rhdiag_block_stats(
                     rhdiag_layer_tensors(self.r.vllm_config, name), ids
                 )
         rhdiag_emit(

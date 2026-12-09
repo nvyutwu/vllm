@@ -1392,6 +1392,77 @@ def _rhdiag_block_stats(tensors: list[Any], block_ids: Sequence[int]) -> list[An
     return out
 
 
+RHDIAG_KV_LAYERS = int(os.environ.get("RH_DIAG_KV_LAYERS", "6") or 6)
+RHDIAG_KV_CHUNK = int(os.environ.get("RH_DIAG_KV_CHUNK", "64") or 64)
+_RHDIAG_KV_LAYOUT_SEEN: set[str] = set()
+
+
+def rhdiag_sample_kv_layers(layer_names: Sequence[str]) -> list[tuple[int, str]]:
+    """RH_DIAG_KV_LAYERS evenly spaced layers of a group, first and last incl."""
+    n = len(layer_names)
+    if n == 0:
+        return []
+    k = max(1, min(n, RHDIAG_KV_LAYERS))
+    idxs = sorted({round(i * (n - 1) / max(1, k - 1)) for i in range(k)})
+    return [(i, layer_names[i]) for i in idxs]
+
+
+def rhdiag_kv_chunk_stats(
+    tensors: list[Any], block_ids: Sequence[int], layer_name: str = ""
+) -> list[Any]:
+    with rhdiag_sync_ok():
+        return _rhdiag_kv_chunk_stats(tensors, block_ids, layer_name)
+
+
+def _rhdiag_kv_chunk_stats(
+    tensors: list[Any], block_ids: Sequence[int], layer_name: str
+) -> list[Any]:
+    """Attention KV: per tensor, per block, [block_id, [byte sum of each
+    RH_DIAG_KV_CHUNK-slot chunk along dim 1]]. Chunks fully inside the
+    transferred token range must match between sender and receiver; the
+    tail of a partially filled block holds unrelated bytes."""
+    import torch
+
+    out: list[Any] = []
+    ids = [int(b) for b in block_ids]
+    if not ids:
+        return out
+    for ti, t in enumerate(tensors):
+        try:
+            key = f"{layer_name}#{ti}"
+            if key not in _RHDIAG_KV_LAYOUT_SEEN:
+                _RHDIAG_KV_LAYOUT_SEEN.add(key)
+                rhdiag_emit(
+                    "kv_layout",
+                    rank=rhdiag_rank(),
+                    layer=layer_name,
+                    tensor=ti,
+                    shape=list(t.shape),
+                    stride=list(t.stride()),
+                    dtype=str(t.dtype),
+                    ptr=int(t.data_ptr()),
+                )
+            idx = torch.tensor(ids, device=t.device, dtype=torch.long)
+            x = t.index_select(0, idx)
+            if x.dim() < 2:
+                out.append({"error": f"dim {x.dim()}"})
+                continue
+            nslot = x.shape[1]
+            x = x.reshape(len(ids), nslot, -1)
+            if x.dtype.is_floating_point:
+                x = x.contiguous().view(torch.uint8).reshape(len(ids), nslot, -1)
+            x = x.to(torch.int64).sum(dim=2)
+            c = RHDIAG_KV_CHUNK
+            pad = (-nslot) % c
+            if pad:
+                x = torch.nn.functional.pad(x, (0, pad))
+            sums = x.reshape(len(ids), -1, c).sum(dim=2).tolist()
+            out.append([[b, row] for b, row in zip(ids, sums)])
+        except Exception as e:  # pragma: no cover
+            out.append({"error": repr(e)})
+    return out
+
+
 def rhdiag_poison_blocks(tensors: list[Any], block_ids: Sequence[int]) -> int:
     with rhdiag_sync_ok():
         return _rhdiag_poison_blocks(tensors, block_ids)

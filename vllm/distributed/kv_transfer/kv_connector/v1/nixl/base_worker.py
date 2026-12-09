@@ -95,10 +95,12 @@ from vllm.v1.core.block_pool import (
     RHDIAG_RECV_FINITE,
     rhdiag_block_stats,
     rhdiag_emit,
+    rhdiag_kv_chunk_stats,
     rhdiag_layer_tensors,
     rhdiag_log_this_rank,
     rhdiag_poison_blocks,
     rhdiag_rank,
+    rhdiag_sample_kv_layers,
     rhdiag_sample_layers,
     rhdiag_sync_ok,
 )
@@ -3738,12 +3740,18 @@ class NixlBaseConnectorWorker:
                     if not is_ssm:
                         # Attention KV: first and last received blocks only.
                         ids = sorted({ids[0], ids[-1]})
+                        names = self.kv_cache_config.transfer_groups[g].layer_names
+                        for li, name in rhdiag_sample_kv_layers(names):
+                            kv[f"g{g}/l{li}"] = rhdiag_kv_chunk_stats(
+                                rhdiag_layer_tensors(self.vllm_config, name),
+                                ids,
+                                name,
+                            )
+                        continue
                     for li, _name, tensors in self._rhdiag_group_tensors(
                         g, sample=True
                     ):
-                        (ssm if is_ssm else kv)[f"g{g}/l{li}"] = rhdiag_block_stats(
-                            tensors, ids
-                        )
+                        ssm[f"g{g}/l{li}"] = rhdiag_block_stats(tensors, ids)
                 rec["state"] = ssm
                 rec["kv"] = kv
                 rhdiag_emit("recv_state", **rec)
