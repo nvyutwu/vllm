@@ -119,6 +119,7 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream, is_meta_module
+from vllm.v1.core.block_pool import RHDIAG_LAYER_NAN, rhdiag_layer_nan_bufs
 
 from ..common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
@@ -1111,6 +1112,19 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             get_layer,
             prefix=f"{prefix}.layers",
         )
+        if RHDIAG_LAYER_NAN:
+            # RH_DIAG_LAYER_NAN: per-layer sticky count of forwards whose
+            # layer output had a non-finite value. Device-side only, so it is
+            # captured into CUDA graphs; the runner reads and zeroes it once
+            # per step. Covers every row, including CUDA-graph padding rows.
+            self.register_buffer(
+                "_rhdiag_layer_nan",
+                torch.zeros(config.num_hidden_layers, dtype=torch.int32),
+                persistent=False,
+            )
+            rhdiag_layer_nan_bufs.append(
+                (f"{type(self).__name__}:{prefix or 'model'}", self)
+            )
 
         if config.dsa_config is not None:
             # A DSA layer silently built as dense MLA would be invisible in
@@ -1307,6 +1321,12 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 prefix_sum=prefix_sum,
                 residual=residual,
             )
+            if RHDIAG_LAYER_NAN:
+                probe = hidden_states if hidden_states is not None else prefix_sum
+                if probe is not None:
+                    self._rhdiag_layer_nan[layer_idx : layer_idx + 1].add_(
+                        (~torch.isfinite(probe)).any().to(torch.int32).reshape(1)
+                    )
             if (layer_idx + 1) in self.aux_hidden_state_layers:
                 if self.use_attn_res:
                     assert prefix_sum is not None

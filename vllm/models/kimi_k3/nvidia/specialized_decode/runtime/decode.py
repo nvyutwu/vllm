@@ -15,6 +15,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
+from vllm.v1.core.block_pool import RHDIAG_LAYER_NAN
 
 from ...ops import attn_res
 from ..cutedsl.attn_res.prepared import (
@@ -105,6 +106,14 @@ def is_uniform_verify(md, q, b):
 def caches_of(attention):
     cache = getattr(attention_layer(attention), "kv_cache", ())
     return [cache] if isinstance(cache, torch.Tensor) else list(cache)
+
+
+def _rhdiag_flag(flags: torch.Tensor, index: int, x: torch.Tensor) -> None:
+    """RH_DIAG_LAYER_NAN: graph-safe sticky non-finite flag for one layer."""
+    if 0 <= index < flags.shape[0]:
+        flags[index : index + 1].add_(
+            (~torch.isfinite(x)).any().to(torch.int32).reshape(1)
+        )
 
 
 class SpecializedDecode:
@@ -473,7 +482,15 @@ class SpecializedDecode:
         prefix, blocks = self.prefix[:b], self.blocks[:b]
         first, second = self.hidden[0][:b], self.hidden[1][:b]
         hidden, pre_ready = x, False
+        rhdiag_flags = (
+            getattr(self.backbone, "_rhdiag_layer_nan", None)
+            if RHDIAG_LAYER_NAN
+            else None
+        )
         for layer, md in zip(self.layers, step.metadata):
+            if rhdiag_flags is not None and isinstance(hidden, torch.Tensor):
+                # Flags the previous layer's output (layer `index`).
+                _rhdiag_flag(rhdiag_flags, layer.layer_idx - 1, hidden)
             index, caches = layer.layer_idx, caches_of(layer.self_attn)
             if not pre_ready:
                 self.before[index].run(hidden, prefix, blocks, first, aux.get(index))
@@ -492,6 +509,8 @@ class SpecializedDecode:
                 first, second = second, first
         if not pre_ready:
             self.final.run(hidden, prefix, blocks, out, aux.get(index + 1))
+        if rhdiag_flags is not None:
+            _rhdiag_flag(rhdiag_flags, index, out)
         self.prefetch.join()
         self.moe_state.join()
         return (out, aux_out) if aux_out else out
@@ -529,6 +548,10 @@ class SpecializedDecode:
                 hidden = moe.run(hidden)
             else:
                 hidden = layer.mlp(hidden)
+            if RHDIAG_LAYER_NAN:
+                rhdiag_flags = getattr(backbone, "_rhdiag_layer_nan", None)
+                if rhdiag_flags is not None:
+                    _rhdiag_flag(rhdiag_flags, layer.layer_idx, hidden)
             if layer.layer_idx + 1 in self.aux_layers:
                 aux.append(
                     backbone._capture_aux_hidden_stream(

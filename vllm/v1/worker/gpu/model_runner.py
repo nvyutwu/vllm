@@ -83,6 +83,26 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
+from vllm.v1.core.block_pool import (
+    RHDIAG_BLOCK0,
+    RHDIAG_BLOCK0_EVERY,
+    RHDIAG_LAYER_NAN,
+    RHDIAG_LIFECYCLE,
+    RHDIAG_NAN_CHECK,
+    RHDIAG_POISON,
+    RHDIAG_RECV_FINITE,
+    RHDIAG_WORKER_ANY,
+    RHDIAG_WSTEP,
+    rhdiag_block_stats,
+    rhdiag_emit,
+    rhdiag_layer_nan_bufs,
+    rhdiag_layer_tensors,
+    rhdiag_log_this_rank,
+    rhdiag_poison_blocks,
+    rhdiag_rank,
+    rhdiag_sample_layers,
+    rhdiag_sync_ok,
+)
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import (
@@ -386,6 +406,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
+        # RH_DIAG_* diagnostics (None unless an RH_DIAG_* env var is set).
+        self._rhdiag: _RhDiagWorker | None = (
+            _RhDiagWorker(self) if RHDIAG_WORKER_ANY else None
+        )
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -1226,6 +1250,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
+            if self._rhdiag is not None:
+                self._rhdiag.after_capture()
 
             # Warmup activations stay cached on the capture streams, which
             # nothing allocates from after capture; release them.
@@ -1764,6 +1790,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
+        if self._rhdiag is not None and RHDIAG_NAN_CHECK:
+            # Before masking (which writes -inf). Target-model logits only.
+            self._rhdiag.nan_check(
+                hidden_states[global_input_batch.logits_indices],
+                logits if shard_metadata is None else None,
+                global_input_batch,
+            )
+
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
@@ -1885,6 +1919,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for req_id, updates in scheduler_output.encoder_input_updates.items():
                     self.encoder_cache.update_encoder_inputs(req_id, updates)
             self.block_tables.apply_staged_writes()
+            if self._rhdiag is not None:
+                self._rhdiag.begin_step(scheduler_output)
             if self.aux_output_connector is not None:
                 # Register this step before the GPU forward.
                 self.aux_output_connector.begin_step(
@@ -2227,6 +2263,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if self._rhdiag is not None and not dummy_run:
+            self._rhdiag.after_forward(input_batch)
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2692,3 +2730,414 @@ def sort_batch_req_ids(
         num,
     )
     return sorted(num_tokens_per_req, key=key)
+
+
+class _RhDiagWorker:
+    """Env-gated P/D corruption diagnostics for the V2 GPU model runner.
+
+    Rank 0 only unless RH_DIAG_ALL_RANKS=1 (POISON runs on every rank).
+    Host reads of GPU results are deferred by one step via pinned buffers
+    and CUDA events so LIFECYCLE + NAN_CHECK do not add a per-step sync.
+    """
+
+    def __init__(self, runner: "GPUModelRunner") -> None:
+        self.r = runner
+        self.log = False
+        self._rank_checked = False
+        # Worker mirror of each request's block-table rows (the V2 block
+        # table is append-only and GPU-resident): req -> [list per group].
+        self.rows: dict[str, list[list[int]]] = {}
+        # group -> {block_id: (req, col)} for live rows.
+        self.owner: list[dict[int, tuple[str, int]]] = []
+        self.nct: dict[str, int] = {}
+        self.nan_seen: set[str] = set()
+        self.pending_nan: list = []
+        self.pending_layer: list = []
+        self.layer_dumps_left = int(
+            __import__("os").environ.get("RH_DIAG_LAYER_NAN_DUMPS", "3") or 3
+        )
+        self.group_info: list[tuple[bool, int, str]] | None = None
+        self.is_producer = bool(
+            runner.vllm_config.kv_transfer_config is not None
+            and runner.vllm_config.kv_transfer_config.is_kv_producer
+        )
+
+    # -- helpers -----------------------------------------------------------
+    def _check_rank(self) -> None:
+        if not self._rank_checked:
+            self._rank_checked = True
+            self.log = rhdiag_log_this_rank()
+
+    def _groups(self) -> list[tuple[bool, int, str]]:
+        """Per KV-cache group: (is_mamba, scheduler block size in tokens, spec)."""
+        if self.group_info is None:
+            cfg = self.r.kv_cache_config
+            info = []
+            for g in cfg.kv_cache_groups:
+                is_mamba = any(isinstance(sp, MambaSpec) for sp in g.distinct_specs)
+                # Same token granularity as the scheduler's manager.
+                bs = int(g.block_size) * (self.r.dcp_size if g.dcp_sharded else 1)
+                info.append((is_mamba, bs, g.manager_cls.__name__))
+            self.group_info = info
+            self.owner = [dict() for _ in info]
+        return self.group_info
+
+    def _layer_names(self, gid: int) -> list[str]:
+        return list(self.r.kv_cache_config.kv_cache_groups[gid].layer_names)
+
+    def _drop(self, req_id: str) -> None:
+        rows = self.rows.pop(req_id, None)
+        self.nct.pop(req_id, None)
+        self.nan_seen.discard(req_id)
+        forget = getattr(self.r.model_state, "rhdiag_forget", None)
+        if forget is not None:
+            forget(req_id)
+        if rows is None:
+            return
+        for gid, row in enumerate(rows):
+            own = self.owner[gid]
+            for b in row:
+                if own.get(b, (None,))[0] == req_id:
+                    del own[b]
+
+    def _fresh_start(self, gid: int, nct: int) -> int:
+        """First column of a new request's row that holds no computed data."""
+        is_mamba, bs, _ = self._groups()[gid]
+        if is_mamba:
+            # The running state sits at column (nct - 1) // bs.
+            return (nct - 1) // bs + 1 if nct > 0 else 0
+        return -(-nct // bs)
+
+    # -- per step ----------------------------------------------------------
+    def begin_step(self, so: Any) -> None:
+        self._check_rank()
+        RHDIAG_WSTEP[0] += 1
+        wstep = RHDIAG_WSTEP[0]
+        groups = self._groups()
+        self._drain(block=False)
+
+        finished = set(so.finished_req_ids)
+        if so.preempted_req_ids:
+            finished |= set(so.preempted_req_ids)
+        for req_id in sorted(finished):
+            if (
+                RHDIAG_RECV_FINITE
+                and self.is_producer
+                and self.log
+                and req_id in self.rows
+            ):
+                self._send_state(req_id, wstep)
+            self._drop(req_id)
+
+        # (req, gid, fresh block ids) appended this step, and all appended ids.
+        fresh: list[tuple[str, int, list[int]]] = []
+        appended: list[tuple[str, int, list[int]]] = []
+        for nr in so.scheduled_new_reqs:
+            self._drop(nr.req_id)
+            row = [list(map(int, g)) for g in nr.block_ids]
+            self.rows[nr.req_id] = row
+            self.nct[nr.req_id] = int(nr.num_computed_tokens)
+            for gid, ids in enumerate(row):
+                start = self._fresh_start(gid, int(nr.num_computed_tokens))
+                fresh.append((nr.req_id, gid, [b for b in ids[start:] if b > 0]))
+                appended.append((nr.req_id, gid, [b for b in ids if b > 0]))
+        cached = so.scheduled_cached_reqs
+        for req_id, nct, nb in zip(
+            cached.req_ids, cached.num_computed_tokens, cached.new_block_ids
+        ):
+            self.nct[req_id] = int(nct)
+            if nb is None:
+                continue
+            row = self.rows.setdefault(req_id, [[] for _ in groups])
+            for gid, ids in enumerate(nb):
+                ids = list(map(int, ids))
+                # Mamba relocates speculative blocks by re-appending them:
+                # those carry live state and are not fresh.
+                own_set = set(row[gid])
+                fresh.append(
+                    (req_id, gid, [b for b in ids if b > 0 and b not in own_set])
+                )
+                appended.append((req_id, gid, [b for b in ids if b > 0]))
+                row[gid].extend(ids)
+
+        # A fresh block still present in another live worker row: the
+        # scheduler freed it (e.g. remove_skipped_blocks) while this worker
+        # still has it in that request's append-only row.
+        overlaps: dict[str, list] = {}
+        for req_id, gid, ids in fresh:
+            own = self.owner[gid]
+            for b in ids:
+                prev = own.get(b)
+                if prev is not None and prev[0] != req_id:
+                    overlaps.setdefault(req_id, []).append(
+                        [gid, b, prev[0], prev[1], self.nct.get(prev[0])]
+                    )
+        for req_id, gid, ids in appended:
+            grow = self.rows[req_id][gid]
+            own = self.owner[gid]
+            for b in ids:
+                own[b] = (req_id, len(grow) - 1 - grow[::-1].index(b))
+        if RHDIAG_LIFECYCLE and self.log and overlaps:
+            for req_id, items in overlaps.items():
+                rhdiag_emit(
+                    "row_overlap",
+                    wstep=wstep,
+                    rank=rhdiag_rank(),
+                    req=req_id,
+                    nct=self.nct.get(req_id),
+                    # [group, block, prev_owner, prev_owner_col, prev_owner_nct]
+                    items=items,
+                )
+
+        if RHDIAG_POISON:
+            self._poison(fresh, wstep)
+
+        if (
+            RHDIAG_BLOCK0
+            and self.log
+            and (wstep == 1 or wstep % max(RHDIAG_BLOCK0_EVERY, 1) == 0)
+        ):
+            self.block0("periodic", wstep)
+
+    def _poison(self, fresh: list, wstep: int) -> None:
+        groups = self._groups()
+        per_req: dict[str, list[list[int]]] = {}
+        for req_id, gid, ids in fresh:
+            if not ids or not groups[gid][0]:
+                continue
+            per_req.setdefault(req_id, [[] for _ in groups])[gid].extend(ids)
+        if not per_req:
+            return
+        by_group: dict[int, set[int]] = {}
+        for rows in per_req.values():
+            for gid, ids in enumerate(rows):
+                if ids:
+                    by_group.setdefault(gid, set()).update(ids)
+        for gid, ids in by_group.items():
+            for name in self._layer_names(gid):
+                rhdiag_poison_blocks(
+                    rhdiag_layer_tensors(self.r.vllm_config, name), sorted(ids)
+                )
+        if self.log:
+            for req_id, rows in per_req.items():
+                rhdiag_emit(
+                    "poison_local",
+                    wstep=wstep,
+                    rank=rhdiag_rank(),
+                    req=req_id,
+                    nct=self.nct.get(req_id),
+                    blocks=rows,
+                )
+
+    def _send_state(self, req_id: str, wstep: int) -> None:
+        """Producer side: checksums of a finished request's blocks, same fields
+        as the decode-side `recv_state`."""
+        ssm: dict[str, Any] = {}
+        kv: dict[str, Any] = {}
+        for gid, (is_mamba, _, _) in enumerate(self._groups()):
+            ids = [b for b in self.rows[req_id][gid] if b > 0]
+            if not ids:
+                continue
+            if not is_mamba:
+                ids = sorted({ids[0], ids[-1]})
+            for li, name in rhdiag_sample_layers(self._layer_names(gid)):
+                (ssm if is_mamba else kv)[f"g{gid}/l{li}"] = rhdiag_block_stats(
+                    rhdiag_layer_tensors(self.r.vllm_config, name), ids
+                )
+        rhdiag_emit(
+            "send_state",
+            wstep=wstep,
+            rank=rhdiag_rank(),
+            req=req_id,
+            nct=self.nct.get(req_id),
+            rows=self.rows[req_id],
+            state=ssm,
+            kv=kv,
+        )
+
+    # -- block 0 -------------------------------------------------------------
+    def block0(self, why: str, wstep: int | None = None) -> None:
+        groups = self._groups()
+        for gid, (_, _, spec) in enumerate(groups):
+            for li, name in rhdiag_sample_layers(self._layer_names(gid)):
+                stats = rhdiag_block_stats(
+                    rhdiag_layer_tensors(self.r.vllm_config, name), [0]
+                )
+                # stats: per tensor [[0, finite, sum, max_abs, zero]]
+                rhdiag_emit(
+                    "block0",
+                    why=why,
+                    step=wstep if wstep is not None else RHDIAG_WSTEP[0],
+                    rank=rhdiag_rank(),
+                    group=gid,
+                    spec=spec,
+                    layer=li,
+                    layer_name=name,
+                    tensors=[
+                        (
+                            {"finite": st[0][1], "zero": st[0][4], "max_abs": st[0][3]}
+                            if isinstance(st, list)
+                            else st
+                        )
+                        for st in stats
+                    ],
+                )
+
+    def after_capture(self) -> None:
+        with rhdiag_sync_ok():
+            self._after_capture()
+
+    def _after_capture(self) -> None:
+        self._check_rank()
+        for _, mod in rhdiag_layer_nan_bufs:
+            buf = getattr(mod, "_rhdiag_layer_nan", None)
+            if buf is not None:
+                if self.log and int(buf.count_nonzero().item()):
+                    rhdiag_emit(
+                        "layer_nan_capture",
+                        flags=buf.tolist(),
+                    )
+                buf.zero_()
+        if RHDIAG_BLOCK0 and self.log:
+            torch.accelerator.synchronize()
+            self.block0("post_capture", 0)
+
+    # -- NaN checks ----------------------------------------------------------
+    def _req_rows(self, input_batch: Any) -> tuple[torch.Tensor, int, int]:
+        n = input_batch.num_reqs
+        total = int(input_batch.cu_num_logits_np[n])
+        cu = input_batch.cu_num_logits[: n + 1]
+        counts = (cu[1:] - cu[:-1]).long()
+        row2req = torch.repeat_interleave(
+            torch.arange(n, device=cu.device), counts, output_size=total
+        )
+        return row2req, n, total
+
+    def nan_check(
+        self, hidden: torch.Tensor, logits: torch.Tensor | None, input_batch: Any
+    ) -> None:
+        if not self.log or input_batch.num_reqs == 0:
+            return
+        row2req, n, total = self._req_rows(input_batch)
+        cols = []
+        for x in (logits, hidden):
+            if x is None:
+                cols.append(torch.zeros(n, dtype=torch.int32, device=row2req.device))
+                continue
+            bad = (~torch.isfinite(x[:total])).any(dim=-1).to(torch.int32)
+            cols.append(
+                torch.zeros(n, dtype=torch.int32, device=bad.device).index_add_(
+                    0, row2req, bad
+                )
+            )
+        snap = torch.stack(cols, dim=1)
+        host = torch.empty(snap.shape, dtype=torch.int32, pin_memory=True)
+        host.copy_(snap, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        self.pending_nan.append(
+            (RHDIAG_WSTEP[0], list(input_batch.req_ids[:n]), host, ev, logits is None)
+        )
+
+    def after_forward(self, input_batch: Any) -> None:
+        if not RHDIAG_LAYER_NAN or not self.log or not rhdiag_layer_nan_bufs:
+            return
+        snaps = []
+        for name, mod in rhdiag_layer_nan_bufs:
+            buf = getattr(mod, "_rhdiag_layer_nan", None)
+            if buf is None:
+                continue
+            host = torch.empty(buf.shape, dtype=buf.dtype, pin_memory=True)
+            host.copy_(buf, non_blocking=True)
+            buf.zero_()
+            snaps.append((name, host))
+        if not snaps:
+            return
+        ev = torch.cuda.Event()
+        ev.record()
+        n = input_batch.num_reqs
+        self.pending_layer.append(
+            (
+                RHDIAG_WSTEP[0],
+                list(input_batch.req_ids[:n]),
+                snaps,
+                ev,
+                int(input_batch.num_tokens),
+                int(getattr(input_batch, "num_tokens_after_padding", 0) or 0),
+            )
+        )
+
+    def _state_slot(self, req_id: str) -> Any:
+        last = getattr(self.r.model_state, "_rhdiag_last", None)
+        if not last or req_id not in last:
+            return None
+        _, wstep, col, phys, aligned = last[req_id]
+        return {"wstep": wstep, "col": col, "blk": phys, "aligned": aligned}
+
+    def _drain(self, block: bool) -> None:
+        with rhdiag_sync_ok():
+            self._drain_impl(block)
+
+    def _drain_impl(self, block: bool) -> None:
+        trigger_block0 = False
+        keep = []
+        for item in self.pending_nan:
+            wstep, req_ids, host, ev, logits_skipped = item
+            if not block and not ev.query():
+                keep.append(item)
+                continue
+            ev.synchronize()
+            for req_id, (bad_logit_rows, bad_hidden_rows) in zip(
+                req_ids, host.tolist()
+            ):
+                if (bad_logit_rows or bad_hidden_rows) and req_id not in self.nan_seen:
+                    self.nan_seen.add(req_id)
+                    trigger_block0 = True
+                    rhdiag_emit(
+                        "first_nan",
+                        wstep=wstep,
+                        rank=rhdiag_rank(),
+                        req=req_id,
+                        nct=self.nct.get(req_id),
+                        bad_logit_rows=bad_logit_rows,
+                        bad_hidden_rows=bad_hidden_rows,
+                        logits_checked=not logits_skipped,
+                        rows=self.rows.get(req_id),
+                        state=self._state_slot(req_id),
+                    )
+        self.pending_nan = keep
+        keep = []
+        for item in self.pending_layer:
+            wstep, req_ids, snaps, ev, ntok, ntok_pad = item
+            if not block and not ev.query():
+                keep.append(item)
+                continue
+            ev.synchronize()
+            flagged = [(name, h.tolist()) for name, h in snaps if bool(h.any())]
+            if flagged and self.layer_dumps_left > 0:
+                self.layer_dumps_left -= 1
+                trigger_block0 = True
+                rhdiag_emit(
+                    "layer_nan",
+                    wstep=wstep,
+                    rank=rhdiag_rank(),
+                    num_tokens=ntok,
+                    num_tokens_padded=ntok_pad,
+                    flags={name: f for name, f in flagged},
+                    first_layer={
+                        name: next(i for i, v in enumerate(f) if v)
+                        for name, f in flagged
+                    },
+                    batch=[
+                        {
+                            "req": r,
+                            "nct": self.nct.get(r),
+                            "rows": self.rows.get(r),
+                            "state": self._state_slot(r),
+                        }
+                        for r in req_ids
+                    ],
+                )
+        self.pending_layer = keep
+        if trigger_block0 and RHDIAG_BLOCK0:
+            self.block0("first_nan")

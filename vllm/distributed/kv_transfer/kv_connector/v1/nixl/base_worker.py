@@ -90,6 +90,18 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.core.block_pool import (
+    RHDIAG_LIFECYCLE,
+    RHDIAG_RECV_FINITE,
+    rhdiag_block_stats,
+    rhdiag_emit,
+    rhdiag_layer_tensors,
+    rhdiag_log_this_rank,
+    rhdiag_poison_blocks,
+    rhdiag_rank,
+    rhdiag_sample_layers,
+    rhdiag_sync_ok,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -3574,10 +3586,13 @@ class NixlBaseConnectorWorker:
         block_ids_for_blocksize_post_process = defaultdict(list)
         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
         direct_device_recving = set[str]()
+        rhdiag_done: list[tuple[str, Any, bool]] = []
         for req_id in done_recving:
             # clean up metadata for completed requests
             meta = self._recving_metadata.pop(req_id, None)
             assert meta is not None, f"{req_id} not found in recving_metadata list"
+            if RHDIAG_LIFECYCLE or RHDIAG_RECV_FINITE:
+                rhdiag_done.append((req_id, meta, req_id in failed_recv_reqs))
 
             # Skip KV sync and post-processing for failed requests
             if req_id in failed_recv_reqs:
@@ -3655,12 +3670,85 @@ class NixlBaseConnectorWorker:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
 
         self._sync_device_after_direct_recv(direct_device_recving)
+        if rhdiag_done:
+            self._rhdiag_recv_done(rhdiag_done)
 
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
             failed_recving=failed_recv_reqs,
         )
+
+    def _rhdiag_group_tensors(
+        self, group: int, sample: bool
+    ) -> list[tuple[int, str, list[Any]]]:
+        names = self.kv_cache_config.transfer_groups[group].layer_names
+        picked = rhdiag_sample_layers(names) if sample else list(enumerate(names))
+        return [
+            (i, name, rhdiag_layer_tensors(self.vllm_config, name))
+            for i, name in picked
+        ]
+
+    def _rhdiag_is_ssm(self, group: int) -> bool:
+        return _is_ssm_spec(self._group_spec_types[group])
+
+    def _rhdiag_poison_recv(self, req_id: str, meta: Any) -> None:
+        """RH_DIAG_POISON: NaN-fill the SSM (KDA/mamba) destination blocks of
+        a pull before its READ is posted, so any state block the READ does not
+        cover reads back as NaN."""
+        poisoned: list[list[int]] = []
+        for g, ids in enumerate(meta.local_physical_block_ids):
+            if not ids or not self._rhdiag_is_ssm(g):
+                poisoned.append([])
+                continue
+            ids = [int(b) for b in ids if int(b) > 0]
+            for _, _, tensors in self._rhdiag_group_tensors(g, sample=False):
+                rhdiag_poison_blocks(tensors, ids)
+            poisoned.append(ids)
+        if any(poisoned):
+            # The poison runs on the compute stream behind any in-flight step;
+            # the RDMA READ is not stream-ordered, so wait for the fill before
+            # posting it (otherwise the fill could land after the data).
+            with rhdiag_sync_ok():
+                torch.accelerator.synchronize()
+        if rhdiag_log_this_rank():
+            rhdiag_emit("poison_recv", req=req_id, rank=rhdiag_rank(), blocks=poisoned)
+
+    def _rhdiag_recv_done(self, done: list[tuple[str, Any, bool]]) -> None:
+        if not rhdiag_log_this_rank():
+            return
+        for req_id, meta, failed in done:
+            rec: dict[str, Any] = dict(
+                req=req_id,
+                rank=rhdiag_rank(),
+                failed=failed,
+                remote_engine=meta.remote.engine_id if meta.remote else None,
+                remote_req=meta.remote.request_id if meta.remote else None,
+                dst=[[int(b) for b in g] for g in meta.local_block_ids],
+                dst_phys=[[int(b) for b in g] for g in meta.local_physical_block_ids],
+            )
+            if RHDIAG_RECV_FINITE and not failed:
+                ssm: dict[str, Any] = {}
+                kv: dict[str, Any] = {}
+                for g, ids in enumerate(meta.local_physical_block_ids):
+                    ids = [int(b) for b in ids if int(b) > 0]
+                    if not ids:
+                        continue
+                    is_ssm = self._rhdiag_is_ssm(g)
+                    if not is_ssm:
+                        # Attention KV: first and last received blocks only.
+                        ids = sorted({ids[0], ids[-1]})
+                    for li, _name, tensors in self._rhdiag_group_tensors(
+                        g, sample=True
+                    ):
+                        (ssm if is_ssm else kv)[f"g{g}/l{li}"] = rhdiag_block_stats(
+                            tensors, ids
+                        )
+                rec["state"] = ssm
+                rec["kv"] = kv
+                rhdiag_emit("recv_state", **rec)
+            else:
+                rhdiag_emit("nixl_recv_done", **rec)
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         """Compatibility wrapper for the legacy completion API."""

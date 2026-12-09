@@ -25,6 +25,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import (
+    RHDIAG_LIFECYCLE,
+    RHDIAG_POISON,
+    rhdiag_emit,
+    rhdiag_log_this_rank,
+    rhdiag_rank,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -79,6 +86,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Aborted cleanup requests have already been removed from the scheduler.
             if meta.awaiting_kvs or any(meta.local_block_ids):
                 self._recving_metadata[req_id] = meta
+            if RHDIAG_POISON and any(meta.local_block_ids):
+                self._rhdiag_poison_recv(req_id, meta)
+            if RHDIAG_LIFECYCLE and rhdiag_log_this_rank():
+                rhdiag_emit(
+                    "nixl_load",
+                    req=req_id,
+                    rank=rhdiag_rank(),
+                    remote_engine=remote_engine_id,
+                    remote_req=meta.remote.request_id,
+                    awaiting=meta.awaiting_kvs,
+                    dst=[[int(b) for b in g] for g in meta.local_block_ids],
+                    dst_phys_n=[len(g) for g in meta.local_physical_block_ids],
+                    remote=[[int(b) for b in g] for g in meta.remote.block_ids],
+                    local_computed=list(meta.local_num_computed_blocks),
+                )
             self._read_blocks_for_req(req_id, meta)
 
         # Start transfers for requests whose handshakes have now finished.
@@ -690,6 +712,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
             # Begin async xfer.
             self.nixl_wrapper.transfer(handle)
+            if RHDIAG_LIFECYCLE and rhdiag_log_this_rank():
+                rhdiag_emit(
+                    "nixl_read",
+                    req=request_id,
+                    rank=rhdiag_rank(),
+                    remote_rank=remote_rank,
+                    remote_req=remote_request_id,
+                    dst=[[int(b) for b in g] for g in local_block_ids],
+                    src=[[int(b) for b in g] for g in remote_block_ids],
+                    n_desc=len(local_block_descs_ids),
+                )
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)

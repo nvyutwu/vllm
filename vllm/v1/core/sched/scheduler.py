@@ -5,6 +5,7 @@ import json
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import replace
 from math import lcm
 from typing import Any
@@ -41,6 +42,12 @@ from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import (
+    RHDIAG_LIFECYCLE,
+    _rhdiag_sched,
+    rhdiag_ctx,
+    rhdiag_emit,
+)
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -500,6 +507,14 @@ class Scheduler(SchedulerInterface):
         # is called once per scheduled step in FIFO order, so these stay in sync.
         self.sched_step_seq = 0
         self.processed_step_seq = 0
+        if RHDIAG_LIFECYCLE:
+            self._rhdiag_step = 0
+            _rhdiag_sched[:] = [self]
+            rhdiag_emit(
+                "sched_init",
+                defer_block_free=self.defer_block_free,
+                defer_async_loads=self.defer_async_loads,
+            )
         # FIFO of (fence_seq, blocks): blocks become safe to free once
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
@@ -908,6 +923,8 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if RHDIAG_LIFECYCLE:
+            self._rhdiag_step = self.current_step
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1091,11 +1108,16 @@ class Scheduler(SchedulerInterface):
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
-                    new_blocks = self.kv_cache_manager.allocate_slots(
-                        request,
-                        num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
-                    )
+                    with (
+                        rhdiag_ctx(req=request.request_id, why="sched_running")
+                        if RHDIAG_LIFECYCLE
+                        else nullcontext()
+                    ):
+                        new_blocks = self.kv_cache_manager.allocate_slots(
+                            request,
+                            num_new_tokens,
+                            num_lookahead_tokens=self.num_lookahead_tokens,
+                        )
 
                     if new_blocks is not None:
                         # The request can be scheduled.
@@ -1718,6 +1740,12 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+                _rhdiag_cm = (
+                    rhdiag_ctx(req=request_id, why="sched_waiting")
+                    if RHDIAG_LIFECYCLE
+                    else nullcontext()
+                )
+                _rhdiag_cm.__enter__()
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
@@ -1736,6 +1764,27 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
                 )
+                _rhdiag_cm.__exit__(None, None, None)
+                if RHDIAG_LIFECYCLE:
+                    rhdiag_emit(
+                        "sched_admit",
+                        req=request_id,
+                        ok=new_blocks is not None,
+                        step=self.current_step,
+                        sseq=self.sched_step_seq,
+                        pseq=self.processed_step_seq,
+                        local_hit=num_new_local_computed_tokens,
+                        ext=num_external_computed_tokens,
+                        load_async=bool(load_kv_async),
+                        blocks=(
+                            [
+                                list(g)
+                                for g in self.kv_cache_manager.get_block_ids(request_id)
+                            ]
+                            if new_blocks is not None
+                            else None
+                        ),
+                    )
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
@@ -2036,6 +2085,9 @@ class Scheduler(SchedulerInterface):
             skip_drafts=not drafts_needed,
         )
 
+        if RHDIAG_LIFECYCLE:
+            self._rhdiag_log_schedule(scheduler_output)
+
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
@@ -2107,7 +2159,20 @@ class Scheduler(SchedulerInterface):
         )
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
-        self._free_request_blocks(request)
+        if RHDIAG_LIFECYCLE:
+            rhdiag_emit(
+                "preempt",
+                req=request.request_id,
+                step=self.current_step,
+                sseq=self.sched_step_seq,
+                pseq=self.processed_step_seq,
+                nct=request.num_computed_tokens,
+                inflight=request.num_in_flight_tokens,
+            )
+            with rhdiag_ctx(req=request.request_id, why="preempt"):
+                self._free_request_blocks(request)
+        else:
+            self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
@@ -3570,6 +3635,40 @@ class Scheduler(SchedulerInterface):
 
         return kv_xfer_params, ec_xfer_params
 
+    def _rhdiag_log_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        step = self.current_step
+        base = dict(step=step, sseq=self.sched_step_seq, pseq=self.processed_step_seq)
+        rhdiag_emit(
+            "sched_step",
+            **base,
+            ntok=scheduler_output.total_num_scheduled_tokens,
+            new=[r.req_id for r in scheduler_output.scheduled_new_reqs],
+            cached=list(scheduler_output.scheduled_cached_reqs.req_ids),
+            finished=sorted(scheduler_output.finished_req_ids),
+            preempted=sorted(scheduler_output.preempted_req_ids or ()),
+            deferred_frees=len(self.deferred_frees),
+        )
+        for r in scheduler_output.scheduled_new_reqs:
+            rhdiag_emit(
+                "sched_new",
+                **base,
+                req=r.req_id,
+                nct=r.num_computed_tokens,
+                blocks=[list(g) for g in r.block_ids],
+            )
+        cached = scheduler_output.scheduled_cached_reqs
+        for req_id, nct, nb in zip(
+            cached.req_ids, cached.num_computed_tokens, cached.new_block_ids
+        ):
+            if nb is not None and any(nb):
+                rhdiag_emit(
+                    "sched_newblocks",
+                    **base,
+                    req=req_id,
+                    nct=nct,
+                    blocks=[list(g) for g in nb],
+                )
+
     def _free_blocks(self, request: Request):
         assert request.is_finished()
         self._free_request_blocks(request)
@@ -3595,6 +3694,33 @@ class Scheduler(SchedulerInterface):
         """Free the request's KV blocks, deferring the return to the block
         pool when an in-flight GPU step may still write them.
         """
+        if RHDIAG_LIFECYCLE:
+            now = self._request_blocks_can_be_freed(request)
+            rhdiag_emit(
+                "free_req",
+                req=request.request_id,
+                step=self.current_step,
+                sseq=self.sched_step_seq,
+                pseq=self.processed_step_seq,
+                last_sseq=getattr(request, "last_sched_seq", None),
+                now=now,
+                status=str(request.status),
+                nct=request.num_computed_tokens,
+            )
+            with rhdiag_ctx(req=request.request_id, why="free_request_blocks"):
+                if now:
+                    self.kv_cache_manager.free(request)
+                    return
+                blocks = self.kv_cache_manager.pop_blocks_for_free(request)
+                if blocks:
+                    self.deferred_frees.append((self.sched_step_seq, blocks))
+                    rhdiag_emit(
+                        "defer_free",
+                        req=request.request_id,
+                        fence=self.sched_step_seq,
+                        blocks=[b.block_id for b in blocks if not b.is_null],
+                    )
+            return
         if self._request_blocks_can_be_freed(request):
             self.kv_cache_manager.free(request)
             return
@@ -3609,6 +3735,10 @@ class Scheduler(SchedulerInterface):
         pool while the step that runs the copy may still be in flight.
         """
         if not self.defer_block_free or fence_seq <= self.processed_step_seq:
+            if RHDIAG_LIFECYCLE:
+                with rhdiag_ctx(why="cow_retained_free", fence=fence_seq):
+                    self.kv_cache_manager.block_pool.free_blocks(blocks)
+                return
             self.kv_cache_manager.block_pool.free_blocks(blocks)
             return
         self.deferred_frees.append((fence_seq, blocks[::-1]))
@@ -3626,6 +3756,10 @@ class Scheduler(SchedulerInterface):
                 break
             _, blocks = self.deferred_frees.popleft()
             # Free in reverse order so that the tail blocks are evicted first.
+            if RHDIAG_LIFECYCLE:
+                with rhdiag_ctx(why="deferred_free", fence=fence):
+                    self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+                continue
             self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
 
     def _drain_deferred_loads(self) -> None:
@@ -3915,13 +4049,18 @@ class Scheduler(SchedulerInterface):
 
         # Free any out-of-window prefix blocks before we hand the block table to
         # the connector, on the processed-token basis (see `allocate_slots`).
-        self.kv_cache_manager.remove_skipped_blocks(
-            request_id=request.request_id,
-            processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
-            ),
-            num_prompt_tokens=request.num_prompt_tokens,
-        )
+        with (
+            rhdiag_ctx(req=request.request_id, why="connector_finished")
+            if RHDIAG_LIFECYCLE
+            else nullcontext()
+        ):
+            self.kv_cache_manager.remove_skipped_blocks(
+                request_id=request.request_id,
+                processed_computed_tokens=max(
+                    0, request.num_computed_tokens - request.num_in_flight_tokens
+                ),
+                num_prompt_tokens=request.num_prompt_tokens,
+            )
 
         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
             request_id=request.request_id,
@@ -4061,7 +4200,12 @@ class Scheduler(SchedulerInterface):
                 # There may be a local cache hit on retry.
                 # (Freed blocks are re-recorded for zeroing when
                 # reallocated, so the skipped blocks need no handling.)
-                self.kv_cache_manager.free(request)
+                with (
+                    rhdiag_ctx(req=request.request_id, why="failed_recv_free")
+                    if RHDIAG_LIFECYCLE
+                    else nullcontext()
+                ):
+                    self.kv_cache_manager.free(request)
 
             self.failed_recving_kv_req_ids.remove(request.request_id)
         else:

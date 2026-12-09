@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
+import os
+import time
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Protocol
@@ -33,6 +36,134 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+# ---------------------------------------------------------------------------
+# RHDIAG: env-gated P/D corruption diagnostics. Every hook in the patch is
+# guarded by one of these module constants; with the env vars unset nothing
+# below is called and behavior is unchanged.
+# ---------------------------------------------------------------------------
+
+
+def _rhdiag_flag(name: str) -> bool:
+    return os.environ.get(name, "0") not in ("", "0", "false", "False")
+
+
+RHDIAG_LIFECYCLE = _rhdiag_flag("RH_DIAG_LIFECYCLE")
+RHDIAG_NAN_CHECK = _rhdiag_flag("RH_DIAG_NAN_CHECK")
+RHDIAG_STATE_FINITE = _rhdiag_flag("RH_DIAG_STATE_FINITE")
+RHDIAG_RECV_FINITE = _rhdiag_flag("RH_DIAG_RECV_FINITE")
+RHDIAG_POISON = _rhdiag_flag("RH_DIAG_POISON")
+RHDIAG_BLOCK0 = _rhdiag_flag("RH_DIAG_BLOCK0")
+RHDIAG_BLOCK0_EVERY = int(os.environ.get("RH_DIAG_BLOCK0_EVERY", "200") or 200)
+RHDIAG_LAYER_NAN = _rhdiag_flag("RH_DIAG_LAYER_NAN")
+# Worker-side events are logged from TP/global rank 0 only unless this is set.
+RHDIAG_ALL_RANKS = _rhdiag_flag("RH_DIAG_ALL_RANKS")
+# Worker step counter (incremented once per real model-runner step).
+RHDIAG_WSTEP = [0]
+# (name, module) of models that own a `_rhdiag_layer_nan` flag buffer.
+rhdiag_layer_nan_bufs: list[tuple[str, Any]] = []
+RHDIAG_WORKER_ANY = (
+    RHDIAG_LIFECYCLE
+    or RHDIAG_NAN_CHECK
+    or RHDIAG_STATE_FINITE
+    or RHDIAG_RECV_FINITE
+    or RHDIAG_POISON
+    or RHDIAG_BLOCK0
+    or RHDIAG_LAYER_NAN
+)
+
+_rhdiag_logger = init_logger("vllm.rhdiag")
+
+
+def rhdiag_emit(ev: str, **fields: Any) -> None:
+    """One grep-able line: `RHDIAG {"ev":...,"ts":...,...}`."""
+    rec = {"ev": ev, "ts": round(time.time(), 6)}
+    rec.update(fields)
+    try:
+        line = json.dumps(rec, separators=(",", ":"), default=str)
+    except Exception:  # pragma: no cover - diagnostics must never raise
+        line = str(rec)
+    _rhdiag_logger.info("RHDIAG %s", line)
+
+
+_rhdiag_rank_cache: list[int] = []
+
+
+def rhdiag_rank() -> int:
+    """Global rank (0 when torch.distributed is not initialized)."""
+    if _rhdiag_rank_cache:
+        return _rhdiag_rank_cache[0]
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            _rhdiag_rank_cache.append(dist.get_rank())
+            return _rhdiag_rank_cache[0]
+    except Exception:
+        pass
+    return 0
+
+
+def rhdiag_log_this_rank() -> bool:
+    return RHDIAG_ALL_RANKS or rhdiag_rank() == 0
+
+
+# Scheduler-side context. The EngineCore scheduler is single threaded, so a
+# plain stack is enough. Entries: dict(req=..., grp=..., mgr=..., why=...).
+_rhdiag_ctx: list[dict[str, Any]] = []
+# The Scheduler registers itself so pool events carry its step counters.
+_rhdiag_sched: list[Any] = []
+
+
+class rhdiag_ctx:
+    """Context manager tagging block-pool events with owner and reason."""
+
+    __slots__ = ("entry",)
+
+    def __init__(self, **entry: Any) -> None:
+        self.entry = entry
+
+    def __enter__(self) -> None:
+        _rhdiag_ctx.append(self.entry)
+
+    def __exit__(self, *exc: Any) -> None:
+        _rhdiag_ctx.pop()
+
+
+def rhdiag_sched_fields() -> dict[str, Any]:
+    if not _rhdiag_sched:
+        return {}
+    s = _rhdiag_sched[0]
+    return {
+        "sseq": getattr(s, "sched_step_seq", None),
+        "pseq": getattr(s, "processed_step_seq", None),
+        "step": getattr(s, "_rhdiag_step", None),
+    }
+
+
+def _rhdiag_ctx_fields() -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    whys: list[Any] = []
+    for entry in _rhdiag_ctx:
+        for k, v in entry.items():
+            if k == "why":
+                if not whys or whys[-1] != v:
+                    whys.append(v)
+            elif v is not None:
+                out[k] = v
+    out["why"] = "/".join(whys) if whys else "?"
+    return out
+
+
+_rhdiag_counter = [0]
+
+
+def rhdiag_pool_event(ev: str, **fields: Any) -> None:
+    _rhdiag_counter[0] += 1
+    rec = _rhdiag_ctx_fields()
+    rec.update(rhdiag_sched_fields())
+    rec.update(fields)
+    rhdiag_emit(ev, **rec)
 
 
 class CachedBlockListener(Protocol):
@@ -844,6 +975,18 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        if RHDIAG_LIFECYCLE and ret:
+            # Blocks that still carried a prefix-cache hash are evicted (reused
+            # cached blocks); unpinned blocks fire a reuse watcher.
+            rhdiag_pool_event(
+                "alloc",
+                blocks=[b.block_id for b in ret],
+                evicted=[b.block_id for b in ret if b.block_hash is not None],
+                unpinned=[
+                    b.block_id for b in ret if b.block_id in self._reuse_watchers
+                ],
+                pool=self.medium,
+            )
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -900,6 +1043,13 @@ class BlockPool:
                 released.append(block)
                 if self.metrics_collector:
                     self.metrics_collector.on_block_released(block)
+        if RHDIAG_LIFECYCLE and released:
+            rhdiag_pool_event(
+                "free",
+                blocks=[b.block_id for b in released],
+                unpin=True,
+                pool=self.medium,
+            )
         self.free_block_queue.append_n(released)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
@@ -951,6 +1101,15 @@ class BlockPool:
             blocks: A list of blocks to touch.
 
         """
+        if RHDIAG_LIFECYCLE and blocks:
+            rhdiag_pool_event(
+                "touch",
+                blocks=[b.block_id for b in blocks if not b.is_null],
+                revived=[
+                    b.block_id for b in blocks if not b.is_null and b.ref_cnt == 0
+                ],
+                pool=self.medium,
+            )
         for block in blocks:
             if block.is_null:
                 continue
@@ -1004,6 +1163,23 @@ class BlockPool:
                     if self.metrics_collector:
                         self.metrics_collector.on_block_released(block)
 
+        if RHDIAG_LIFECYCLE and (blocks_to_evict_first or blocks_to_evict_last):
+            # Only blocks whose ref_cnt reached 0 are logged: those are the
+            # ones that can be handed out again. `cached` ones keep a hash
+            # (prefix-cache hits can revive them via `touch`).
+            rhdiag_pool_event(
+                "free",
+                blocks=[b.block_id for b in blocks_to_evict_first]
+                + [b.block_id for b in blocks_to_evict_last],
+                cached=[b.block_id for b in blocks_to_evict_last]
+                + [
+                    b.block_id
+                    for b in blocks_to_evict_first
+                    if b.block_hash is not None
+                ],
+                evict_first=evict_first,
+                pool=self.medium,
+            )
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
@@ -1030,6 +1206,8 @@ class BlockPool:
             )
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block, notify=True)
+        if RHDIAG_LIFECYCLE and block_ids:
+            rhdiag_pool_event("evict_hash", blocks=sorted(block_ids), pool=self.medium)
         if self.cached_block_listener is not None:
             self.cached_block_listener.flush()
 
@@ -1122,3 +1300,121 @@ class BlockPool:
         events = self.kv_event_queue
         self.kv_event_queue = []
         return events
+
+
+# ---------------------------------------------------------------------------
+# RHDIAG worker-side tensor helpers (GPU). Only called when an RH_DIAG_* flag
+# is set; they import torch lazily so the scheduler never touches CUDA.
+# ---------------------------------------------------------------------------
+
+
+def rhdiag_sync_ok() -> Any:
+    """Diagnostics syncs on purpose; keep the sync-debug checker quiet."""
+    try:
+        from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+        return gpu_sync_allowed()
+    except Exception:  # pragma: no cover
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+
+def rhdiag_flatten_tensors(obj: Any, depth: int = 0) -> list[Any]:
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return [obj]
+    out: list[Any] = []
+    if depth < 3 and isinstance(obj, (list, tuple)):
+        for item in obj:
+            out.extend(rhdiag_flatten_tensors(item, depth + 1))
+    return out
+
+
+def rhdiag_layer_tensors(vllm_config: Any, layer_name: str) -> list[Any]:
+    """Typed per-layer cache views as bound on the attention module."""
+    try:
+        ctx = vllm_config.compilation_config.static_forward_context
+        layer = ctx.get(layer_name)
+        if layer is None:
+            return []
+        return rhdiag_flatten_tensors(getattr(layer, "kv_cache", None))
+    except Exception:
+        return []
+
+
+def rhdiag_sample_layers(layer_names: Sequence[str]) -> list[tuple[int, str]]:
+    """First, middle and last layer of a group (deduplicated)."""
+    n = len(layer_names)
+    if n == 0:
+        return []
+    idxs = sorted({0, n // 2, n - 1})
+    return [(i, layer_names[i]) for i in idxs]
+
+
+def rhdiag_block_stats(tensors: list[Any], block_ids: Sequence[int]) -> list[Any]:
+    with rhdiag_sync_ok():
+        return _rhdiag_block_stats(tensors, block_ids)
+
+
+def _rhdiag_block_stats(tensors: list[Any], block_ids: Sequence[int]) -> list[Any]:
+    """Per tensor, per block: [block_id, finite, sum, max_abs]. Host syncs."""
+    import torch
+
+    out: list[Any] = []
+    ids = [int(b) for b in block_ids]
+    if not ids:
+        return out
+    for t in tensors:
+        try:
+            idx = torch.tensor(ids, device=t.device, dtype=torch.long)
+            x = t.index_select(0, idx)
+            if not x.dtype.is_floating_point:
+                # Raw/quantized byte views: only a byte checksum is meaningful.
+                bsum = x.reshape(len(ids), -1).to(torch.int64).sum(dim=1).tolist()
+                out.append([[b, None, int(v), None, None] for b, v in zip(ids, bsum)])
+                continue
+            x = x.float().reshape(len(ids), -1)
+            finite = torch.isfinite(x).all(dim=1)
+            s = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0).sum(dim=1)
+            mx = torch.nan_to_num(x.abs(), nan=float("inf")).amax(dim=1)
+            zero = (x == 0).all(dim=1)
+            rows = torch.stack([finite.float(), s, mx, zero.float()], dim=1).tolist()
+            out.append(
+                [
+                    [b, bool(r[0]), round(r[1], 6), r[2], bool(r[3])]
+                    for b, r in zip(ids, rows)
+                ]
+            )
+        except Exception as e:  # pragma: no cover
+            out.append({"error": repr(e)})
+    return out
+
+
+def rhdiag_poison_blocks(tensors: list[Any], block_ids: Sequence[int]) -> int:
+    with rhdiag_sync_ok():
+        return _rhdiag_poison_blocks(tensors, block_ids)
+
+
+def _rhdiag_poison_blocks(tensors: list[Any], block_ids: Sequence[int]) -> int:
+    """Fill `block_ids` rows of every tensor with NaN (0xFF bytes for integer
+    views, which decode as NaN in fp32/bf16/fp16/fp8-e4m3). Never block 0."""
+    import torch
+
+    ids = sorted({int(b) for b in block_ids if int(b) > 0})
+    if not ids:
+        return 0
+    n = 0
+    for t in tensors:
+        idx = torch.tensor(ids, device=t.device, dtype=torch.long)
+        if t.dtype.is_floating_point:
+            t.index_fill_(0, idx, float("nan"))
+        elif t.dtype == torch.uint8:
+            t.index_fill_(0, idx, 255)
+        elif t.dtype == torch.int8:
+            t.index_fill_(0, idx, -1)
+        else:
+            continue
+        n += 1
+    return n

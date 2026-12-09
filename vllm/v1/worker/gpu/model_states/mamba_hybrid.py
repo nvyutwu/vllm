@@ -21,6 +21,16 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
+from vllm.v1.core.block_pool import (
+    RHDIAG_LIFECYCLE,
+    RHDIAG_STATE_FINITE,
+    RHDIAG_WSTEP,
+    rhdiag_emit,
+    rhdiag_layer_tensors,
+    rhdiag_log_this_rank,
+    rhdiag_rank,
+    rhdiag_sync_ok,
+)
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -121,6 +131,19 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
+        # RH_DIAG_LIFECYCLE / RH_DIAG_STATE_FINITE bookkeeping (rank 0 only
+        # unless RH_DIAG_ALL_RANKS).
+        self._rhdiag_on = bool(
+            (RHDIAG_LIFECYCLE or RHDIAG_STATE_FINITE) and self.prefix_caching
+        )
+        self._rhdiag_rank_checked = False
+        self._rhdiag_want_snapshot = False
+        self._rhdiag_pending: list[Any] = []
+        # req_id -> last logged (col, src_col, phys...) tuple
+        self._rhdiag_last: dict[str, Any] = {}
+        self._rhdiag_state_bad: set[str] = set()
+        self._rhdiag_state_tensors: list[Any] | None = None
+        self._rhdiag_kv_cache_config: KVCacheConfig | None = None
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
@@ -147,6 +170,7 @@ class MambaHybridModelState(DefaultModelState):
             )
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return
+        self._rhdiag_kv_cache_config = kv_cache_config
         if self._mamba_state_copy_funcs is None:
             mamba_groups = get_mamba_groups(kv_cache_config)
             mamba_types = {spec.mamba_type for spec in mamba_groups}
@@ -232,6 +256,15 @@ class MambaHybridModelState(DefaultModelState):
                 dst_cols=self._mamba_state_idx_gpu,
                 num_reqs=num_reqs,
             )
+        if self._rhdiag_on and not self._rhdiag_rank_checked:
+            # torch.distributed is up by the first real step.
+            self._rhdiag_rank_checked = True
+            self._rhdiag_on = rhdiag_log_this_rank()
+        if self._rhdiag_on:
+            # Snapshot in prepare_attn, once the aligned (kernel) state ids for
+            # this step exist.
+            self._rhdiag_want_snapshot = True
+            self._rhdiag_drain(block=False)
 
     def prepare_attn(
         self,
@@ -336,6 +369,13 @@ class MambaHybridModelState(DefaultModelState):
                             ctx.aligned_state_indices[group_idx, :graph_size],
                             None if accepted is None else accepted[:graph_size],
                         )
+            if self._rhdiag_want_snapshot and not for_capture:
+                self._rhdiag_want_snapshot = False
+                self._rhdiag_snapshot(
+                    input_batch,
+                    block_tables,
+                    all_group_indices if aligned_index_builders else None,
+                )
 
         mamba_attn_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
@@ -385,6 +425,138 @@ class MambaHybridModelState(DefaultModelState):
                 attn_metadata, attn_groups, for_capture=for_capture
             )
         return attn_metadata
+
+    # ------------------------------------------------------------------
+    # RHDIAG: per-request Mamba/KDA state slot used by this step.
+    # ------------------------------------------------------------------
+    def _rhdiag_get_state_tensors(self) -> list[Any]:
+        """[(group_id, layer_idx, tensor)] for layer 0 and a middle layer of
+        every Mamba group (conv + recurrent views)."""
+        if self._rhdiag_state_tensors is not None:
+            return self._rhdiag_state_tensors
+        out: list[Any] = []
+        cfg = self._rhdiag_kv_cache_config
+        ctx = self._mamba_ctx
+        if cfg is not None and ctx is not None:
+            for gid in ctx.mamba_group_ids:
+                names = cfg.kv_cache_groups[gid].layer_names
+                for li in sorted({0, len(names) // 2}):
+                    if li < len(names):
+                        for t in rhdiag_layer_tensors(self.vllm_config, names[li]):
+                            if t.dtype.is_floating_point:
+                                out.append((gid, li, t))
+        self._rhdiag_state_tensors = out
+        return out
+
+    def _rhdiag_snapshot(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        aligned: torch.Tensor | None,
+    ) -> None:
+        ctx = self._mamba_ctx
+        num_reqs = input_batch.num_reqs
+        if ctx is None or num_reqs == 0:
+            return
+        idx = input_batch.idx_mapping[:num_reqs].long()
+        rows = torch.arange(num_reqs, device=self.device)
+        col = self._mamba_state_idx_gpu[idx].long()
+        src = self._mamba_src_col_gpu[idx].long()
+        parts = [col, src, self._mamba_src_off_gpu[idx].long()]
+        for gid in ctx.mamba_group_ids:
+            bt = block_tables[gid]
+            parts.append(bt[rows, col.clamp(min=0)].long())
+            parts.append(bt[rows, src.clamp(min=0)].long())
+        if aligned is not None:
+            # [G, num_reqs, slots] -> [num_reqs, G * slots]: the ids the KDA
+            # kernels read/write this step (slot 0 = running state).
+            parts.extend(
+                aligned[:, :num_reqs].permute(1, 0, 2).reshape(num_reqs, -1).long().T
+            )
+        if RHDIAG_STATE_FINITE:
+            # Finite flag of each request's slot-0 state, per sampled layer.
+            state_ids = (
+                aligned[0, :num_reqs, 0].long() if aligned is not None else parts[3]
+            )
+            for _, _, t in self._rhdiag_get_state_tensors():
+                x = t.index_select(0, state_ids.clamp(min=0))
+                parts.append(torch.isfinite(x.reshape(num_reqs, -1)).all(dim=1).long())
+        snap = torch.stack(parts, dim=1)
+        host = torch.empty(snap.shape, dtype=torch.int64, pin_memory=True)
+        host.copy_(snap, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record()
+        self._rhdiag_pending.append(
+            (
+                RHDIAG_WSTEP[0],
+                list(input_batch.req_ids[:num_reqs]),
+                host,
+                event,
+                len(ctx.mamba_group_ids),
+                None if aligned is None else int(aligned.shape[2]),
+            )
+        )
+
+    def _rhdiag_drain(self, block: bool) -> None:
+        with rhdiag_sync_ok():
+            self._rhdiag_drain_impl(block)
+
+    def _rhdiag_drain_impl(self, block: bool) -> None:
+        import os as _os
+
+        log_every = _os.environ.get("RH_DIAG_STATE_EVERY", "0") not in ("", "0")
+        keep: list[Any] = []
+        for item in self._rhdiag_pending:
+            wstep, req_ids, host, event, n_groups, n_slots = item
+            if not block and not event.query():
+                keep.append(item)
+                continue
+            event.synchronize()
+            arr = host.tolist()
+            n_state = 3 + 2 * n_groups
+            n_aligned = n_groups * n_slots if n_slots else 0
+            tensors = self._rhdiag_get_state_tensors() if RHDIAG_STATE_FINITE else []
+            for req_id, row in zip(req_ids, arr):
+                col, src, off = row[0], row[1], row[2]
+                phys = row[3:n_state]
+                aligned_ids = row[n_state : n_state + n_aligned]
+                finite = row[n_state + n_aligned :]
+                key = (col, tuple(phys), tuple(aligned_ids[:1]))
+                changed = self._rhdiag_last.get(req_id, (None,))[0] != key
+                if RHDIAG_LIFECYCLE and (changed or log_every or src != col):
+                    rhdiag_emit(
+                        "state_slot",
+                        wstep=wstep,
+                        rank=rhdiag_rank(),
+                        req=req_id,
+                        col=col,
+                        src_col=src,
+                        prev_accepted=off + 1,
+                        # per mamba group: [block at col, block at src_col]
+                        blk=phys,
+                        aligned=aligned_ids,
+                    )
+                self._rhdiag_last[req_id] = (key, wstep, col, phys, aligned_ids)
+                if finite and not all(finite) and req_id not in self._rhdiag_state_bad:
+                    self._rhdiag_state_bad.add(req_id)
+                    rhdiag_emit(
+                        "first_state_nonfinite",
+                        wstep=wstep,
+                        rank=rhdiag_rank(),
+                        req=req_id,
+                        col=col,
+                        blk=phys,
+                        aligned=aligned_ids,
+                        layers=[
+                            [gid, li, bool(f)]
+                            for (gid, li, _), f in zip(tensors, finite)
+                        ],
+                    )
+        self._rhdiag_pending = keep
+
+    def rhdiag_forget(self, req_id: str) -> None:
+        self._rhdiag_last.pop(req_id, None)
+        self._rhdiag_state_bad.discard(req_id)
 
     def postprocess_state(
         self,

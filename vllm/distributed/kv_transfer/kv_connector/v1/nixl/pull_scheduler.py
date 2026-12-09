@@ -13,6 +13,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
 from vllm.logger import init_logger
+from vllm.v1.core.block_pool import (
+    RHDIAG_LIFECYCLE,
+    rhdiag_emit,
+    rhdiag_sched_fields,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -170,6 +175,23 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                         for group in blocks.blocks
                     )
 
+                    if RHDIAG_LIFECYCLE:
+                        rhdiag_emit(
+                            "nixl_dst",
+                            **rhdiag_sched_fields(),
+                            req=request.request_id,
+                            remote_engine=params.get("remote_engine_id"),
+                            remote_req=params.get("remote_request_id"),
+                            n_ext=num_external_tokens,
+                            nct=request.num_computed_tokens,
+                            dst=[list(g) for g in local_block_ids],
+                            unclipped=[list(g) for g in unhashed_local_block_ids],
+                            all_blocks=[[b.block_id for b in g] for g in blocks.blocks],
+                            local_computed=list(local_num_computed_blocks),
+                            remote_nblocks=[
+                                len(g) for g in params.get("remote_block_ids") or ()
+                            ],
+                        )
                     # Get unhashed blocks to pull from remote. Mind that a full prefix
                     # cache hit is indicated with an empty list.
                     self._reqs_need_recv[request.request_id] = (

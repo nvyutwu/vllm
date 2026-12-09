@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import (
+    RHDIAG_LIFECYCLE,
+    BlockPool,
+    _rhdiag_counter,
+    rhdiag_ctx,
+    rhdiag_pool_event,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -267,6 +273,79 @@ class SingleTypeKVCacheManager(ABC):
         # alias (CacheConfig.replay_boundary_alias); set by the coordinator,
         # 0 = off.
         self.replay_alias_unit: int = 0
+        if RHDIAG_LIFECYCLE:
+            self._rhdiag_wrap_methods()
+
+    # Manager entry points whose block-pool traffic is tagged with the owning
+    # request, this group and the method name (RH_DIAG_LIFECYCLE only).
+    _RHDIAG_WRAPPED: ClassVar[tuple[str, ...]] = (
+        "add_local_computed_blocks",
+        "allocate_external_computed_blocks",
+        "allocate_new_blocks",
+        "free",
+        "pop_blocks_for_free",
+        "remove_skipped_blocks",
+        "cache_blocks",
+        "cache_blocks_on_free",
+        "_apply_cow",
+        "_claim_ring_block",
+        "_relocate_speculative_block",
+        "_deprioritize_superseded_state",
+        "reset_prefix_cache",
+    )
+
+    def _rhdiag_wrap_methods(self) -> None:
+        mgr = type(self).__name__
+        grp = self.kv_cache_group_id
+
+        def make(name: str, fn: Any) -> Any:
+            def wrapped(*args: Any, **kwargs: Any) -> Any:
+                req = kwargs.get("request_id")
+                if req is None:
+                    req = kwargs.get("request")
+                if req is None and args:
+                    req = args[0]
+                if not isinstance(req, str):
+                    req = getattr(req, "request_id", None)
+                with rhdiag_ctx(req=req, grp=grp, mgr=mgr, why=name):
+                    n_events = _rhdiag_counter[0]
+                    if name == "_relocate_speculative_block":
+                        req_blocks, block_idx = args[0], args[1]
+                        rhdiag_pool_event(
+                            "relocate",
+                            block=req_blocks[block_idx].block_id,
+                            from_col=block_idx,
+                            to_col=len(req_blocks),
+                        )
+                    out = fn(*args, **kwargs)
+                    if name == "pop_blocks_for_free" and out:
+                        rhdiag_pool_event(
+                            "pop_for_free",
+                            blocks=[b.block_id for b in out if not b.is_null],
+                        )
+                    elif (
+                        name == "remove_skipped_blocks"
+                        and _rhdiag_counter[0] != n_events
+                    ):
+                        # Only when this call actually freed something.
+                        rhdiag_pool_event(
+                            "skip_basis",
+                            processed=kwargs.get(
+                                "processed_computed_tokens",
+                                args[1] if len(args) > 1 else None,
+                            ),
+                            row=[
+                                b.block_id for b in self.req_to_blocks.get(str(req), ())
+                            ],
+                        )
+                    return out
+
+            return wrapped
+
+        for name in self._RHDIAG_WRAPPED:
+            fn = getattr(self, name, None)
+            if fn is not None:
+                setattr(self, name, make(name, fn))
 
     @classmethod
     def _get_num_evictable_blocks(cls, blocks: Sequence[KVCacheBlock]):
