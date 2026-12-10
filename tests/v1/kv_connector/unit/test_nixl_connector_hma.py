@@ -42,6 +42,7 @@ from .utils import (
     create_request,
     create_vllm_config,
     expand_strided_descs,
+    init_nixl_read_deadline_state,
     make_kv_cache_config,
     make_nixl_push_scheduler,
     make_nixl_scheduler,
@@ -57,6 +58,8 @@ def region_pull_worker():
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import TPMapping
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker.engine_id = "D"
     worker.tp_rank = 0
     worker.block_size = 64
@@ -467,6 +470,8 @@ def test_needs_split_local_xfer_handles(use_mla, source_ranks, tp_ratio, expecte
     )
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker.use_mla = use_mla
     plan = MagicMock()
     plan.all_source_ranks = source_ranks
@@ -487,6 +492,10 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
     scheduler = object.__new__(NixlPullConnectorScheduler)
+
+    scheduler._recving_req_ids = set()
+
+    scheduler._reqs_abort_recv = set()
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
@@ -541,6 +550,10 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
     scheduler = object.__new__(NixlPullConnectorScheduler)
+
+    scheduler._recving_req_ids = set()
+
+    scheduler._reqs_abort_recv = set()
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
@@ -645,6 +658,8 @@ def test_apply_dcp_prefix_caching_matches_global_logical_positions(
 
     worker = object.__new__(NixlConnectorWorker)
 
+    init_nixl_read_deadline_state(worker)
+
     actual_local, actual_remote = worker._apply_dcp_prefix_caching(
         local_ids,
         remote_ids,
@@ -674,6 +689,7 @@ def test_logical_to_kernel_block_ids_with_hma():
     # Create a mock worker with just the required attributes
     # (use __new__ to skip __init__)
     worker = object.__new__(NixlConnectorWorker)
+    init_nixl_read_deadline_state(worker)
 
     # Simulate HMA scenario: logical block size = 32, kernel block size = 16
     # So each logical block maps to 2 kernel blocks eg [0]->[0,1]
@@ -719,6 +735,8 @@ def test_sync_device_after_direct_recv_gates(
     )
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker._has_mamba = has_mamba
     worker.use_host_buffer = use_host_buffer
 
@@ -803,6 +821,8 @@ def test_read_blocks_for_req_expands_remote_ids(
     resolved_types = tuple(kind_to_spec_type[n] for n in group_kinds)
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker.block_size = 16
     worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
     worker._invalid_remote_engines = set()
@@ -927,6 +947,8 @@ def test_apply_prefix_caching_mamba_hybrid(
     from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker._has_mamba = True
     worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
     worker._group_spec_types = (AttentionSpec, MambaSpec)
@@ -1007,6 +1029,8 @@ def test_apply_prefix_caching_ssm_prefix_cache_hit(
     from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker._has_mamba = True
     worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
     worker._group_spec_types = (AttentionSpec, MambaSpec)
@@ -1038,6 +1062,8 @@ def test_apply_prefix_caching_ssm_unpairable_slots_rejected():
     from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker._has_mamba = True
     worker._physical_blocks_per_logical_kv_block = 10
     worker._group_spec_types = (AttentionSpec, MambaSpec)
@@ -1114,6 +1140,8 @@ def test_mismatched_physical_per_logical_fails_with_prefix_caching(
     )
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
     worker.kv_cache_config = make_kv_cache_config(
         block_size=16,
@@ -2174,6 +2202,8 @@ def test_logical_to_kernel_block_ids_with_remote_ratio(
     )
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
     worker.kv_cache_config = make_kv_cache_config(
         block_size=16,
@@ -2492,6 +2522,8 @@ def test_push_write_hybrid_mla_replicates_attention():
     from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
     worker = object.__new__(NixlPushConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker.shutdown = lambda: None  # type: ignore[method-assign]  # silence __del__
     worker.use_mla = True
     worker._has_mamba = True
@@ -2559,6 +2591,8 @@ def _make_host_buffer_worker(copy_op):
     )
 
     worker = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(worker)
     worker.use_host_buffer = True
     worker.copy_blocks = copy_op
     return worker

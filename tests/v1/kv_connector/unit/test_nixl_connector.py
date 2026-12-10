@@ -101,6 +101,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     expand_strided_descs,
+    init_nixl_read_deadline_state,
     make_kv_cache_config,
     maybe_update_block_size,
     region_pairs_by_index,
@@ -2542,6 +2543,7 @@ def _run_abort_timeout_test(llm: LLM, timeout: int):
 
 def test_mixed_memory_local_descriptors_split_by_memory_type():
     worker = object.__new__(NixlConnectorWorker)
+    init_nixl_read_deadline_state(worker)
     worker.transfer_topo = MagicMock()
     worker.block_size = 16
     worker.engine_id = "local"
@@ -2587,6 +2589,7 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
 def recv_worker():
     """Receive lifecycle state without distributed or device initialization."""
     worker = object.__new__(NixlConnectorWorker)
+    init_nixl_read_deadline_state(worker)
     worker.transfer_topo = MagicMock()
     worker.transfer_topo.block_size_ratio.return_value = 1
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
@@ -2775,6 +2778,7 @@ def test_hisparse_shared_host_pool_dram_reader_per_node(nnodes):
     dram_readers = []
     for tp_rank in range(tp_size):
         worker = object.__new__(NixlConnectorWorker)
+        init_nixl_read_deadline_state(worker)
         worker.vllm_config = vllm_config
         worker.kv_cache_config = kv_cache_config
         worker._mixed_mem_types = True
@@ -3719,6 +3723,7 @@ class TestPeerReplacement:
             self._connect()
         self._results()
         self.transport.remove_remote_agent.assert_called_once_with("old")
+        self.transport.send_notif.reset_mock()
 
         self.worker.start_load_kv(NixlConnectorMetadata())
         assert "old" in self.worker._handshake_futures
@@ -4776,7 +4781,10 @@ def test_recv_failure_waits_for_sibling_transfer(recv_worker, sibling_state):
     results = worker.get_transfer_results()
     assert results.finished_recving == results.failed_recving == {"request"}
     assert worker.get_block_ids_with_load_errors() == {1, 2, 3}
-    worker.nixl_wrapper.send_notif.assert_not_called()
+    # Nothing is in flight any more, so the producer may free its blocks.
+    worker.nixl_wrapper.send_notif.assert_called_once_with(
+        "prefill", notif_msg=b"request:1"
+    )
 
     results = worker.get_transfer_results()
     assert results.finished_recving == results.failed_recving == set()

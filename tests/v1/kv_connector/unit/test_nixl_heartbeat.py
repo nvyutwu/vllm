@@ -9,7 +9,7 @@ import pytest
 
 from vllm.v1.outputs import KVConnectorOutput
 
-from .utils import create_request, make_nixl_scheduler
+from .utils import create_request, init_nixl_read_deadline_state, make_nixl_scheduler
 
 _ENGINE_A = "my-engine-id"
 
@@ -28,6 +28,8 @@ def _worker_stub():
     )
 
     w = object.__new__(NixlConnectorWorker)
+
+    init_nixl_read_deadline_state(w)
     w._reqs_to_send = {}
     w._lease_extension = 20
     w._reqs_to_process = set()

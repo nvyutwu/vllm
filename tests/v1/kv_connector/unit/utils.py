@@ -606,6 +606,19 @@ def make_kv_cache_config(
     )
 
 
+def init_nixl_read_deadline_state(worker) -> None:
+    """Read-deadline state for a NIXL worker built via __new__."""
+    worker._recv_deadlines = {}
+    worker._timed_out_recvs = set()
+    worker._aborted_recvs = set()
+    worker._xfer_peers = {}
+    worker._release_notifs = {}
+    worker._timed_out_remote_engines = set()
+    worker._force_removed_agents = set()
+    worker._kv_read_timeout = 120.0
+    worker._kv_abort_read_timeout = 30.0
+
+
 def make_nixl_scheduler(
     has_mamba: bool = False,
     is_hma_required: bool = False,
@@ -659,6 +672,8 @@ def make_nixl_scheduler(
         sched._reqs_in_batch = set()
         sched._reqs_not_processed = set()
         sched._reqs_need_save = {}
+        sched._recving_req_ids = set()
+        sched._reqs_abort_recv = set()
         sched.use_host_buffer = False
         sched.engine_id = "test-engine"
         sched.transfer_tp_size = 1

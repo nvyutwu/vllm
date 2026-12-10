@@ -177,9 +177,10 @@ class TestReadDeadline:
         self._expire("old-req")
         before = time.perf_counter()
         assert self._results().failed_recving == {"old-req"}
+        after = time.perf_counter()
         # Its connection is reset once "other" drains, at most 30 s from now.
-        assert before <= self.worker._recv_deadlines["other"] <= before + 30
-        assert self.worker._recv_deadlines["healthy-req"] > before + 30
+        assert before + 30 <= self.worker._recv_deadlines["other"] <= after + 30
+        assert self.worker._recv_deadlines["healthy-req"] > after + 30
         assert "old" in self.worker._remote_agents
         self.transport.remove_remote_agent.assert_not_called()
 
@@ -220,7 +221,7 @@ class TestReadDeadline:
         released: list[int] = []
 
         def release(handle):
-            if handle == stuck and not released:
+            if handle == stuck and not self.transport.remove_remote_agent.called:
                 raise RuntimeError("NIXL_ERR_REPOST_ACTIVE")
             released.append(handle)
 
