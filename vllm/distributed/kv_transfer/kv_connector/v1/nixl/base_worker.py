@@ -23,6 +23,7 @@ import regex as re
 import torch
 import zmq
 
+import vllm.envs as envs
 from vllm.config import get_layers_from_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
@@ -143,6 +144,15 @@ RegionPair = tuple[int, int, int]
 # Max slack (s) kept before a remote lease deadline when heartbeating or reading:
 # absorbs clock-offset estimation error and notification/read latency.
 _KV_BLOCKS_EXPIRY_SAFETY_MARGIN = 5.0
+
+
+def _split_registration(start: int, end: int, row_stride: int) -> list[tuple[int, int]]:
+    cap = envs.VLLM_NIXL_MAX_REG_BYTES
+    length = end - start
+    if cap <= 0 or length <= cap or row_stride <= 0 or row_stride > cap:
+        return [(start, length)]
+    piece = (cap // row_stride) * row_stride
+    return [(off, min(piece, end - off)) for off in range(start, end, piece)]
 
 
 @dataclass(slots=True)
@@ -889,6 +899,7 @@ class NixlBaseConnectorWorker:
         self._registered_descs: list[Any] = []
         # Memory type -> (address, length, device, "") ranges to register.
         self._registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
+        self._reg_row_stride = 0
         self._kv_unregistered = False
 
         # In progress transfers.
@@ -1529,6 +1540,7 @@ class NixlBaseConnectorWorker:
         )
 
         registration_ranges: dict[tuple[int, str], tuple[int, int, int]] = {}
+        reg_row_stride: dict[tuple[int, str], int] = {}
         layout = KVCacheLayout[self.kv_cache_layout].layer_view_order
         region_mem_types: list[str] = []
         base_addrs: list[int] = []
@@ -1625,6 +1637,11 @@ class NixlBaseConnectorWorker:
                     # Host staging allocates compact blocks, dropping page
                     # padding, so a block holds its stride, not the padded page.
                     block_len = block_stride
+            if not group.host_resident:
+                reg_key = (registration_base, mem_type)
+                reg_row_stride[reg_key] = max(
+                    reg_row_stride.get(reg_key, 0), block_stride
+                )
             if cache.ndim == 4 and layer_spec.has_layer_views:
                 block = byte_view(cache)
                 # A block is one run of bytes unless its heads are apart in
@@ -1667,15 +1684,21 @@ class NixlBaseConnectorWorker:
                 "Mixed-device KV registration is only supported for MLA "
                 "models without Mamba layers."
             )
+        row_strides = set(reg_row_stride.values())
+        if envs.VLLM_NIXL_MAX_REG_BYTES > 0 and len(row_strides) > 1:
+            raise ValueError(
+                "VLLM_NIXL_MAX_REG_BYTES needs one block row stride across KV "
+                f"storages, got {sorted(row_strides)}"
+            )
+        self._reg_row_stride = max(row_strides, default=0)
         self._registration_ranges = {
             mem_type: [
-                (start, end - start, device_id, "")
-                for (_, cache_mem_type), (
-                    start,
-                    end,
-                    device_id,
-                ) in registration_ranges.items()
-                if cache_mem_type == mem_type
+                (piece_start, piece_len, device_id, "")
+                for key, (start, end, device_id) in registration_ranges.items()
+                if key[1] == mem_type
+                for piece_start, piece_len in _split_registration(
+                    start, end, reg_row_stride.get(key, 0)
+                )
             ]
             for mem_type in sorted(set(region_mem_types))
             if not (mem_type == "DRAM" and self._skip_dram_xfer)
@@ -1808,6 +1831,31 @@ class NixlBaseConnectorWorker:
         strided_descs[:, 4] = block_size_ratio
         return strided_descs
 
+    def _split_at_registrations(self, descs: np.ndarray) -> np.ndarray:
+        cap = envs.VLLM_NIXL_MAX_REG_BYTES
+        row = self._reg_row_stride
+        if cap <= 0 or row <= 0 or row > cap or len(descs) == 0:
+            return descs
+        rows_per_piece = cap // row
+        out: list[tuple[int, int, int, int, int]] = []
+        for addr, length, dev, stride, count in descs.tolist():
+            if count <= 1 or stride * (count - 1) + length <= row:
+                out.append((addr, length, dev, stride, count))
+                continue
+            if stride % row == 0 and rows_per_piece % (stride // row) == 0:
+                per = rows_per_piece // (stride // row)
+            elif row % stride == 0:
+                per = rows_per_piece * (row // stride)
+            else:
+                raise ValueError(
+                    f"strided desc stride {stride} does not tile block row {row}"
+                )
+            out.extend(
+                (addr + k * stride, length, dev, stride, min(per, count - k))
+                for k in range(0, count, per)
+            )
+        return np.array(out, dtype=np.uint64).reshape(-1, 5)
+
     def _prep_descs(
         self,
         nixl_agent_meta: NixlAgentMetadata,
@@ -1886,7 +1934,9 @@ class NixlBaseConnectorWorker:
             )
             if not self._mixed_mem_types:
                 handle = self.nixl_wrapper.prep_xfer_dlist(
-                    "NIXL_INIT_AGENT", descs, mem_type=self.region_mem_types[0]
+                    "NIXL_INIT_AGENT",
+                    self._split_at_registrations(descs),
+                    mem_type=self.region_mem_types[0],
                 )
                 self._local_desc_lists[local_ranges] = _LocalDescs(handle, starts)
             else:
@@ -1908,7 +1958,7 @@ class NixlBaseConnectorWorker:
                     )
                 handle = self.nixl_wrapper.prep_xfer_dlist(
                     "NIXL_INIT_AGENT",
-                    descs[~row_is_dram],
+                    self._split_at_registrations(descs[~row_is_dram]),
                     mem_type=self.nixl_memory_type,
                 )
                 self._local_desc_lists[local_ranges] = _LocalDescs(
@@ -1944,7 +1994,9 @@ class NixlBaseConnectorWorker:
             )
         if len(descs):
             handle = self.nixl_wrapper.prep_xfer_dlist(
-                remote_agent_name, descs, mem_type=paired_mem_types.pop()
+                remote_agent_name,
+                self._split_at_registrations(descs),
+                mem_type=paired_mem_types.pop(),
             )
             stage.xfer_side_handles[remote_tp_rank] = handle
 

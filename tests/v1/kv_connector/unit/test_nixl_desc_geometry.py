@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 import torch
 
+import vllm.envs as envs
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
     make_kv_cache_group_from_specs,
@@ -98,6 +99,7 @@ class _RecordingNixl:
 
     def __init__(self, *args, **kwargs):
         self.dlists: dict[int, np.ndarray] = {}
+        self.raw_dlists: dict[int, np.ndarray] = {}
         self.xfers: list[tuple] = []
         self.registered: list[tuple[list[tuple], object]] = []
         self._next_handle = 1
@@ -120,6 +122,7 @@ class _RecordingNixl:
     def prep_xfer_dlist(self, agent, descs, mem_type=None):
         handle = self._next_handle
         self._next_handle += 1
+        self.raw_dlists[handle] = np.asarray(descs, dtype=np.uint64).copy()
         # Store per-block (addr, len, dev) rows so desc ids index directly.
         self.dlists[handle] = expand_strided_descs(np.asarray(descs, dtype=np.uint64))
         return handle
@@ -350,6 +353,133 @@ def test_peers_placing_layers_differently_in_a_block_pair_by_layer():
         for offset, num_bytes in ((0, 128), (128, 64))
         for b in range(4)
     ]
+
+
+def _set_max_reg_bytes(monkeypatch, cap):
+    monkeypatch.setattr(envs, "VLLM_NIXL_MAX_REG_BYTES", cap, raising=False)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "cap, row_stride, length, expected",
+    [
+        (0, 256, 4096, [(0, 4096)]),
+        (4096, 256, 4096, [(0, 4096)]),
+        (128, 256, 4096, [(0, 4096)]),
+        (1024, 0, 4096, [(0, 4096)]),
+        (1024, 256, 4096, [(0, 1024), (1024, 1024), (2048, 1024), (3072, 1024)]),
+        (1000, 256, 2048, [(0, 768), (768, 768), (1536, 512)]),
+        (256, 256, 600, [(0, 256), (256, 256), (512, 88)]),
+    ],
+)
+def test_split_registration_cuts_whole_rows_up_to_the_cap(
+    monkeypatch, cap, row_stride, length, expected
+):
+    _set_max_reg_bytes(monkeypatch, cap)
+    base = 1 << 40
+    pieces = bw._split_registration(base, base + length, row_stride)
+    assert pieces == [(base + start, n) for start, n in expected]
+    assert sum(n for _, n in pieces) == length
+    if len(pieces) > 1:
+        assert all(n <= cap and n % row_stride == 0 for _, n in pieces[:-1])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "descs, expected",
+    [
+        (
+            [[1000, 128, 0, 256, 10]],
+            [
+                [1000, 128, 0, 256, 4],
+                [1000 + 4 * 256, 128, 0, 256, 4],
+                [1000 + 8 * 256, 128, 0, 256, 2],
+            ],
+        ),
+        (
+            [[1000, 64, 0, 128, 10]],
+            [[1000, 64, 0, 128, 8], [1000 + 8 * 128, 64, 0, 128, 2]],
+        ),
+        (
+            [[1000, 128, 0, 512, 5]],
+            [
+                [1000, 128, 0, 512, 2],
+                [1000 + 2 * 512, 128, 0, 512, 2],
+                [1000 + 4 * 512, 128, 0, 512, 1],
+            ],
+        ),
+        ([[1000, 128, 0, 256, 4]], [[1000, 128, 0, 256, 4]]),
+        ([[1000, 128, 0, 256, 1]], [[1000, 128, 0, 256, 1]]),
+        ([[1000, 64, 0, 64, 4]], [[1000, 64, 0, 64, 4]]),
+        ([[1000, 64, 0, 96, 20]], None),
+    ],
+)
+def test_strided_descs_split_at_registration_pieces(monkeypatch, descs, expected):
+    _set_max_reg_bytes(monkeypatch, 1024)
+    worker, _ = _make_packed_mla_view_worker({"L0": (0, 128), "L1": (128, 128)}, 256)
+    assert worker._reg_row_stride == 256
+    descs = np.array(descs, dtype=np.uint64)
+    if expected is None:
+        with pytest.raises(ValueError, match="does not tile block row"):
+            worker._split_at_registrations(descs)
+        return
+    split = worker._split_at_registrations(descs)
+    assert split.tolist() == expected
+    assert expand_strided_descs(split).tolist() == (
+        expand_strided_descs(descs).tolist()
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "worker_cls", [NixlPullConnectorWorker, NixlPushConnectorWorker]
+)
+@pytest.mark.parametrize("one_group", [True, False])
+@pytest.mark.parametrize("cap", [0, 600, 1 << 20])
+def test_max_reg_bytes_registers_row_aligned_pieces_and_splits_descs(
+    monkeypatch, worker_cls, one_group, cap
+):
+    _set_max_reg_bytes(monkeypatch, cap)
+    num_blocks, stride = 8, 256
+    layouts = {"L0": (0, 128), "L1": (128, 128)}
+    worker, raw = _make_packed_mla_view_worker(
+        layouts,
+        stride,
+        num_blocks=num_blocks,
+        worker_cls=worker_cls,
+        one_group=one_group,
+    )
+    base = raw.data_ptr()
+    if 0 < cap < raw.nbytes:
+        pieces = [(base + start, 512) for start in range(0, raw.nbytes, 512)]
+    else:
+        pieces = [(base, raw.nbytes)]
+    assert worker._registered_descs == [[(*piece, 0, "") for piece in pieces]]
+
+    metadata = msgspec.msgpack.decode(
+        worker.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    metadata.engine_id = "remote"
+    worker.add_remote_agent(metadata)
+    local, remote = _stage_descs(worker)
+
+    if one_group:
+        expected = [[base + b * stride, stride, 0] for b in range(num_blocks)]
+    else:
+        expected = [
+            [base + offset + b * stride, 128, 0]
+            for offset, _ in layouts.values()
+            for b in range(num_blocks)
+        ]
+    assert local.tolist() == remote.tolist() == expected
+
+    stage = remote_stage(worker, "remote")
+    for handle in (stage.local_descs.handle, stage.xfer_side_handles[0]):
+        dlist = worker.nixl_wrapper.raw_dlists[handle].tolist()
+        assert len(dlist) == (1 if one_group else len(layouts)) * len(pieces)
+        for addr, length, _, desc_stride, count in dlist:
+            end = addr + desc_stride * (count - 1) + length
+            assert any(start <= addr and end <= start + size for start, size in pieces)
 
 
 @pytest.mark.cpu_test

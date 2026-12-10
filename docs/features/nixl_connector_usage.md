@@ -179,6 +179,12 @@ See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration
     - Connection info is passed via KVTransferParams from prefiller to decoder for handshake
     - After a [process checkpoint](../serving/online_serving/README.md#process-checkpoint-apis) restore, an interface address the restored pod lacks becomes its address on the same interface. Process checkpoints need `--checkpoint-prepare-on-startup` and pull mode, and a checkpoint taken after a restore cannot be restored.
 
+- `VLLM_NIXL_MAX_REG_BYTES`: Largest KV cache memory registration, in bytes
+    - Default: 0 (each KV cache storage is registered whole)
+    - When set, each KV cache storage larger than this is registered as pieces of whole block rows of at most this size, and transfer descriptors are cut at the piece boundaries
+    - Set the same value on the prefiller and the decoder
+    - Use it on hosts whose kernel RDMA core lacks the fix for DMA offsets of blocks of 4 GiB or more (Linux commit `15fe76e23615`, "RDMA/umem: Fix truncation for block sizes >= 4G"), where RDMA into a registration larger than 4 GiB lands at a wrong address without an error. `2147483648` (2 GiB) keeps every registration below 4 GiB
+
 - `kv_lease_duration` (via `kv_connector_extra_config`): Lease duration (in seconds) for the prefiller's KV cache blocks. (Optional)
     - Default: 30
     - When a prefill request finishes, its KV blocks are held for this duration waiting for the decoder to read them. While the request is queued on the decoder, periodic heartbeats automatically extend the lease. If neither a heartbeat nor a read notification arrives before the lease expires, the blocks are freed. The heartbeat interval and extension amount are derived automatically from this value.
