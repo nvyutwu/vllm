@@ -4125,6 +4125,9 @@ class NixlBaseConnectorWorker:
             self._timed_out_recvs.add(req_id)
             if remote is not None:
                 self._timed_out_remote_engines.add(remote.engine_id)
+                # The reset waits for the engine's other reads; a stuck one
+                # must not hold it (and fail new reads) for a full timeout.
+                self._bound_engine_reads(remote.engine_id, now)
             logger.warning(
                 "%s KV read of request %s (remote request %s on engine %s) "
                 "still has %d transfer(s) in progress on rank %s; failing the "
@@ -4148,6 +4151,23 @@ class NixlBaseConnectorWorker:
             self._recv_deadlines[req_id] = now + _STUCK_RELEASE_RETRY_S
             self._force_remove_agents(req_id, retained)
         return retained
+
+    def _bound_engine_reads(self, engine_id: EngineId, now: float) -> None:
+        """Give the in-flight reads from an engine at most the abort read
+        timeout, as its connection is about to be reset."""
+        if self._kv_abort_read_timeout <= 0:
+            return
+        deadline = now + self._kv_abort_read_timeout
+        for req_id, handles in self._recving_transfers.items():
+            meta = self._recving_metadata.get(req_id)
+            if (
+                handles
+                and meta is not None
+                and meta.remote is not None
+                and meta.remote.engine_id == engine_id
+                and self._recv_deadlines.get(req_id, deadline) > deadline
+            ):
+                self._recv_deadlines[req_id] = deadline
 
     def _force_remove_agents(
         self, req_id: ReqId, handles: list[TransferHandle]

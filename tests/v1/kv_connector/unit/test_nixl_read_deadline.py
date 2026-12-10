@@ -166,6 +166,27 @@ class TestReadDeadline:
         assert not self.worker._recv_deadlines
         assert not self.worker._xfer_peers
 
+    def test_timeout_bounds_other_reads_from_the_engine(self):
+        stuck, other, healthy = self._start(
+            self._request(),
+            self._request(req_id="other"),
+            self._request("healthy", host="other-host"),
+        )
+        self._states({stuck, other, healthy})
+        self._results()
+        self._expire("old-req")
+        before = time.perf_counter()
+        assert self._results().failed_recving == {"old-req"}
+        # Its connection is reset once "other" drains, at most 30 s from now.
+        assert before <= self.worker._recv_deadlines["other"] <= before + 30
+        assert self.worker._recv_deadlines["healthy-req"] > before + 30
+        assert "old" in self.worker._remote_agents
+        self.transport.remove_remote_agent.assert_not_called()
+
+        self._expire("other")
+        assert self._results().failed_recving == {"other"}
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+
     def test_next_request_reconnects_after_reset(self):
         (stuck,) = self._start(self._request())
         self._states({stuck})
