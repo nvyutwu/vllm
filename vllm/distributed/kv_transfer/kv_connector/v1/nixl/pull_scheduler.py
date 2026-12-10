@@ -202,6 +202,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                         # something to pull; a full local hit stays RUNNING.
                         num_external_tokens > 0,
                     )
+                    if num_external_tokens > 0:
+                        self._recving_req_ids.add(request.request_id)
 
                 else:
                     logger.warning(
@@ -242,6 +244,11 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         # Stop heartbeating for aborted requests that never reached finished_recving:
         # normal path cleans up in update_connector_output.
         self._stop_heartbeat(request.request_id)
+        if request.request_id in self._recving_req_ids:
+            # Finished while its KV read runs (eg a client abort): the workers
+            # bound the read so its blocks are not held indefinitely.
+            self._recving_req_ids.discard(request.request_id)
+            self._reqs_abort_recv.add(request.request_id)
 
         if params.get("do_remote_prefill"):
             # If do_remote_prefill is still True when the request is finished,

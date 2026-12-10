@@ -107,6 +107,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         while not self._ready_requests.empty():
             self._read_blocks_for_req(*self._ready_requests.get_nowait())
 
+        # Aborted while waiting on remote KV: bound their reads.
+        self.abort_recvs(metadata.reqs_to_abort_recv)
+
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
             # Replicated-KV PCP: only PCP rank 0 serves the KV, so this rank
             # has nothing to send. Report the requests as sent right away so
@@ -194,7 +197,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     def _read_blocks_for_req(self, req_id: str, meta: ReqMeta):
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
-        if engine_id in self._invalid_remote_engines:
+        if engine_id in self._invalid_remote_engines or req_id in self._aborted_recvs:
             self._handle_failed_transfer(
                 req_id, None, self._recv_failures, record_failed_transfer=False
             )
@@ -726,6 +729,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)
+            self._xfer_peers[handle] = (remote_agent, notif_id)
             return True
         except Exception as e:
             self._log_failure(
@@ -807,6 +811,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         self._recving_transfers[request_id].append(unstarted)
                 raise
             self._recving_transfers[request_id].append(handle)
+            # The notification is deferred until every part has finished.
+            self._xfer_peers[handle] = (notif_agent, None)
 
     def _get_new_notifs(self) -> set[str]:
         """Get req_ids which got a remote xfer message. When multiple consumers

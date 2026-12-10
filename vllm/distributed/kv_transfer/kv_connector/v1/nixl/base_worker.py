@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -131,6 +131,11 @@ _SHARED_REGION_GROUP_ID = -1
 # Re-handshake delay bounds for a pull peer whose local metadata keeps getting
 # invalidated, eg due to a persistent RDMA fault.
 _INVALID_PEER_MIN_BACKOFF_S = 1.0
+# Default bound on how long a read may keep running once its request is
+# aborted; above the RC transport retry timeout (UCX_RC_TIMEOUT x retries).
+_KV_ABORT_READ_TIMEOUT_S = 30.0
+# Retry interval for releasing a stuck read that NIXL refused to release.
+_STUCK_RELEASE_RETRY_S = 5.0
 _INVALID_PEER_MAX_BACKOFF_S = 60.0
 _MAX_HYBRID_BLOCK_SPLIT = 128
 
@@ -826,6 +831,25 @@ class NixlBaseConnectorWorker:
         self._lease_safety_margin = min(
             _KV_BLOCKS_EXPIRY_SAFETY_MARGIN, kv_lease_duration / 6
         )
+        # A KV read still in progress this long after it was posted is failed,
+        # released and its peer connection reset. It must stay well above the
+        # transport's own retry timeout, so that the NIC has finished or failed
+        # the operation and no late DMA can land in blocks we hand back.
+        # <= 0 disables the deadline.
+        self._kv_read_timeout = float(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "kv_read_timeout", kv_lease_duration
+            )
+        )
+        # Once its request is aborted, a read gets at most this long to finish.
+        self._kv_abort_read_timeout = float(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "kv_abort_read_timeout",
+                min(_KV_ABORT_READ_TIMEOUT_S, self._kv_read_timeout)
+                if self._kv_read_timeout > 0
+                else _KV_ABORT_READ_TIMEOUT_S,
+            )
+        )
 
         self._bidirectional_kv_xfer_enabled: bool = (
             vllm_config.kv_transfer_config.get_from_extra_config(
@@ -1168,6 +1192,23 @@ class NixlBaseConnectorWorker:
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
         self._recv_failures: set[ReqId] = set()
         self._pending_recv_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
+        # Read deadline per request, set when its transfers are first polled.
+        self._recv_deadlines: dict[ReqId, float] = {}
+        # Requests whose reads ran past their deadline, and aborted ones.
+        self._timed_out_recvs: set[ReqId] = set()
+        self._aborted_recvs: set[ReqId] = set()
+        # handle -> (remote agent, notification NIXL sends when it completes).
+        # The notification is None when it is deferred (split DRAM/VRAM reads).
+        self._xfer_peers: dict[TransferHandle, tuple[str, bytes | None]] = {}
+        # Notifications of reads that failed or were released unfinished. Sent
+        # once the request has no transfers left, so the producer frees its
+        # blocks at once instead of at lease expiry.
+        self._release_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
+        # Remote engines with a read past its deadline; their connections are
+        # reset once their reads drain.
+        self._timed_out_remote_engines: set[EngineId] = set()
+        # Agents removed early because a stuck transfer could not be released.
+        self._force_removed_agents: set[str] = set()
 
         # Handshake metadata of this worker for NIXL transfers.
         self.xfer_handshake_metadata: NixlHandshakePayload | None = None
@@ -3649,6 +3690,7 @@ class NixlBaseConnectorWorker:
                     self._recv_failures.remove(req_id)
                     failed_recv_reqs.add(req_id)
             done_recving.update(failed_recv_reqs)
+        transfer_failed_reqs = set(failed_recv_reqs)
         # KV read while the remote may have released the blocks must not be used.
         failed_recv_reqs |= self._get_lease_lapsed_recvs(
             done_recving - failed_recv_reqs
@@ -3674,10 +3716,20 @@ class NixlBaseConnectorWorker:
             assert meta is not None, f"{req_id} not found in recving_metadata list"
             if RHDIAG_LIFECYCLE or RHDIAG_RECV_FINITE:
                 rhdiag_done.append((req_id, meta, req_id in failed_recv_reqs))
+            self._recv_deadlines.pop(req_id, None)
+            self._timed_out_recvs.discard(req_id)
+            self._aborted_recvs.discard(req_id)
 
             # Skip KV sync and post-processing for failed requests
             if req_id in failed_recv_reqs:
-                self._pending_recv_notifs.pop(req_id, None)
+                if req_id in transfer_failed_reqs:
+                    # No transfer of this request is left in flight, so the
+                    # producer can free the blocks now.
+                    self._send_release_notifs(req_id)
+                else:
+                    # A lapsed lease: the producer was notified or freed them.
+                    self._pending_recv_notifs.pop(req_id, None)
+                    self._release_notifs.pop(req_id, None)
                 if self._report_invalid_block_ids:
                     self._invalid_block_ids.put(set(meta.local_block_ids[0]))
                 logger.warning(
@@ -3686,6 +3738,7 @@ class NixlBaseConnectorWorker:
                 )
                 continue
 
+            self._release_notifs.pop(req_id, None)
             self._send_pending_recv_notifs(req_id)
             assert meta.remote is not None
             if self.use_host_buffer:
@@ -3993,6 +4046,8 @@ class NixlBaseConnectorWorker:
         """
         done_req_ids: set[str] = set()
         failed_req_ids: set[str] = set()
+        reads = transfers is self._recving_transfers and self._kv_read_timeout > 0
+        now = time.perf_counter()
         for req_id, handles in list(transfers.items()):
             in_progress = []
             for handle in handles:
@@ -4002,6 +4057,7 @@ class NixlBaseConnectorWorker:
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)
                         self.nixl_wrapper.release_xfer_handle(handle)
+                        self._xfer_peers.pop(handle, None)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
                     else:
@@ -4025,12 +4081,113 @@ class NixlBaseConnectorWorker:
                     ):
                         in_progress.append(handle)
 
+            if (
+                reads
+                and in_progress
+                and now
+                >= self._recv_deadlines.setdefault(req_id, now + self._kv_read_timeout)
+            ):
+                in_progress = self._expire_stuck_reads(
+                    req_id, in_progress, failed_req_ids, now
+                )
+
             if not in_progress:
                 done_req_ids.add(req_id)
                 del transfers[req_id]
             else:
                 transfers[req_id] = in_progress
         return done_req_ids, failed_req_ids
+
+    def _expire_stuck_reads(
+        self,
+        req_id: ReqId,
+        handles: list[TransferHandle],
+        failed_req_ids: set[ReqId],
+        now: float,
+    ) -> list[TransferHandle]:
+        """Fail a request whose reads outlived their deadline.
+
+        Releases the handles (NIXL cancels in-progress backend requests) and
+        schedules a reset of the connection to the remote engine, whose
+        endpoint is presumed broken. If a handle cannot be released, its
+        remote agents are removed right away so the transport fails what is
+        still outstanding; the handle (and so the request's blocks) is kept
+        until a later release succeeds.
+
+        Returns:
+            The handles that must be retained.
+
+        """
+        meta = self._recving_metadata.get(req_id)
+        remote = meta.remote if meta is not None else None
+        first = req_id not in self._timed_out_recvs
+        if first:
+            self._timed_out_recvs.add(req_id)
+            if remote is not None:
+                self._timed_out_remote_engines.add(remote.engine_id)
+            logger.warning(
+                "%s KV read of request %s (remote request %s on engine %s) "
+                "still has %d transfer(s) in progress on rank %s; failing the "
+                "request, releasing them and resetting the connection to %s.",
+                "Aborted" if req_id in self._aborted_recvs else "Timed-out",
+                req_id,
+                remote.request_id if remote is not None else None,
+                remote.engine_id if remote is not None else None,
+                len(handles),
+                self.tp_rank,
+                sorted({p[0] for h in handles if (p := self._xfer_peers.get(h))}),
+            )
+        retained = [
+            handle
+            for handle in handles
+            if not self._handle_failed_transfer(
+                req_id, handle, failed_req_ids, record_failed_transfer=first
+            )
+        ]
+        if retained:
+            self._recv_deadlines[req_id] = now + _STUCK_RELEASE_RETRY_S
+            self._force_remove_agents(req_id, retained)
+        return retained
+
+    def _force_remove_agents(
+        self, req_id: ReqId, handles: list[TransferHandle]
+    ) -> None:
+        """Remove the remote agents of transfers that cannot be released, so
+        the transport closes their endpoints and fails what is outstanding."""
+        for agent in sorted(
+            {p[0] for h in handles if (p := self._xfer_peers.get(h))}
+            - self._force_removed_agents
+        ):
+            logger.error(
+                "Could not release a stuck KV read of request %s; removing "
+                "remote agent %s to stop it. Its blocks stay allocated until "
+                "the transfer is released.",
+                req_id,
+                agent,
+            )
+            self._force_removed_agents.add(agent)
+            try:
+                self.nixl_wrapper.remove_remote_agent(agent)
+            except Exception:
+                logger.exception("Failed to remove remote agent %s.", agent)
+
+    def abort_recvs(self, req_ids: Iterable[ReqId]) -> None:
+        """Bound the reads of aborted requests by the abort read timeout.
+
+        A read is not cancelled at once: a healthy one finishes and returns
+        its blocks safely, and cancelling one the NIC may still be serving
+        could let a late DMA land in blocks given to another request.
+        """
+        now = time.perf_counter()
+        for req_id in req_ids:
+            if req_id not in self._recving_metadata:
+                continue
+            self._aborted_recvs.add(req_id)
+            if req_id in self._recving_transfers and self._kv_abort_read_timeout > 0:
+                deadline = now + self._kv_abort_read_timeout
+                self._recv_deadlines[req_id] = min(
+                    self._recv_deadlines.get(req_id, deadline), deadline
+                )
 
     def _try_release_xfer_handle(self, req_id: str, handle: int) -> bool:
         """Release a handle, returning False if the caller must retain it."""
@@ -4045,6 +4202,10 @@ class NixlBaseConnectorWorker:
                 error=e,
             )
             return False
+        # A transfer released unfinished never sends its notification.
+        peer = self._xfer_peers.pop(handle, None)
+        if peer is not None and peer[1] is not None:
+            self._release_notifs.setdefault(req_id, []).append((peer[0], peer[1]))
         return True
 
     def _handle_failed_transfer(
@@ -4085,6 +4246,19 @@ class NixlBaseConnectorWorker:
         if failed_req_ids is not None:
             failed_req_ids.add(req_id)
         return handle is None or self._try_release_xfer_handle(req_id, handle)
+
+    def _send_release_notifs(self, req_id: str) -> None:
+        """Tell the producer a failed request is done with its blocks.
+
+        A read only reads the producer's memory, so once none of this rank's
+        transfers is in flight the producer may reuse the blocks; without this
+        it holds them until its lease expires.
+        """
+        notifs = self._release_notifs.pop(req_id, [])
+        notifs += self._pending_recv_notifs.pop(req_id, [])
+        if notifs:
+            self._pending_recv_notifs[req_id] = notifs
+            self._send_pending_recv_notifs(req_id)
 
     def _send_pending_recv_notifs(self, req_id: str) -> None:
         """Send notifications deferred by split DRAM/VRAM reads."""
@@ -4627,7 +4801,18 @@ class NixlBaseConnectorWorker:
                 return
             replaced = self._remote_agents.keys() - self._engine_by_address.values()
         now = time.perf_counter()
-        for engine_id in self._failed_remote_engines - self._invalid_remote_engines:
+        failed = self._failed_remote_engines | self._timed_out_remote_engines
+        for engine_id in failed - self._invalid_remote_engines:
+            if engine_id in self._timed_out_remote_engines:
+                if engine_id in self._remote_agents:
+                    # Reads that never finish point at a broken endpoint.
+                    logger.warning(
+                        "KV reads from remote engine %s timed out; resetting "
+                        "its connection once its reads drain.",
+                        engine_id,
+                    )
+                    self._mark_remote_engine_invalid(engine_id, now)
+                continue
             if engine_id in self._disconnected_remote_engines:
                 # Skip an engine whose agents were already removed (no NIXL state left).
                 if engine_id in self._remote_agents:
@@ -4650,6 +4835,7 @@ class NixlBaseConnectorWorker:
                 )
         self._failed_remote_engines.clear()
         self._disconnected_remote_engines.clear()
+        self._timed_out_remote_engines.clear()
         # Invalid peers keep rejecting new reads until their backoff has elapsed.
         invalid = {
             engine_id
@@ -4723,10 +4909,14 @@ class NixlBaseConnectorWorker:
                 if eid == engine_id:
                     del self._engine_by_address[address]
         for agent_name in agents.values():
+            if agent_name in self._force_removed_agents:
+                self._force_removed_agents.discard(agent_name)
+                continue
             self.nixl_wrapper.remove_remote_agent(agent_name)
 
         self._failed_remote_engines.discard(engine_id)
         self._disconnected_remote_engines.discard(engine_id)
+        self._timed_out_remote_engines.discard(engine_id)
         self._invalid_remote_engines.discard(engine_id)
 
         self.kv_caches_base_addr.pop(engine_id, None)

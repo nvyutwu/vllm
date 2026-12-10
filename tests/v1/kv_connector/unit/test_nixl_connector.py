@@ -2611,6 +2611,15 @@ def recv_worker():
     worker._expired_send_reqs = set()
     worker._invalid_block_ids = queue.Queue()
     worker._pending_recv_notifs = {}
+    worker._recv_deadlines = {}
+    worker._timed_out_recvs = set()
+    worker._aborted_recvs = set()
+    worker._xfer_peers = {}
+    worker._release_notifs = {}
+    worker._timed_out_remote_engines = set()
+    worker._force_removed_agents = set()
+    worker._kv_read_timeout = 120.0
+    worker._kv_abort_read_timeout = 30.0
     worker._reqs_to_send = {}
     worker._replicated_pcp_done_sending = set()
     worker._is_hma_required = False
@@ -2665,17 +2674,22 @@ def test_mixed_memory_read_notifies_after_both_transfers_finish(recv_worker):
     )
 
 
-def test_mixed_memory_read_failure_does_not_notify_producer(recv_worker):
-    """A failed half of a split READ must suppress its success notification."""
+def test_mixed_memory_read_failure_notifies_producer_once_done(recv_worker):
+    """A failed split READ still frees the producer's blocks, but only once
+    neither half is in flight."""
     worker = recv_worker
     worker._recving_transfers = {"request": [101, 102]}
     worker._pending_recv_notifs = {"request": [("prefill", b"request:1")]}
-    worker.nixl_wrapper.check_xfer_state.side_effect = ["ERR", "DONE"]
+    worker.nixl_wrapper.check_xfer_state.side_effect = ["ERR", "PROC", "DONE"]
+
+    assert worker.get_finished() == (set(), set())
+    worker.nixl_wrapper.send_notif.assert_not_called()
 
     assert worker.get_finished() == (set(), {"request"})
-
     assert "request" not in worker._pending_recv_notifs
-    worker.nixl_wrapper.send_notif.assert_not_called()
+    worker.nixl_wrapper.send_notif.assert_called_once_with(
+        "prefill", notif_msg=b"request:1"
+    )
 
 
 def test_hisparse_dram_rank0_only_read_keeps_device_part(recv_worker):

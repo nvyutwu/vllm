@@ -142,6 +142,10 @@ class NixlBaseConnectorScheduler:
         self._last_heartbeat_time: float = 0.0
         # Requests tracked since the last heartbeat round, sent right away.
         self._new_heartbeat_reqs: set[tuple[EngineId, ReqId]] = set()
+        # D side: requests parked on a remote KV read the workers still run,
+        # and those of them aborted since the last metadata was built.
+        self._recving_req_ids: set[ReqId] = set()
+        self._reqs_abort_recv: set[ReqId] = set()
 
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
         # blocks per KV cache group. This is used to clip the local attention window.
@@ -605,6 +609,7 @@ class NixlBaseConnectorScheduler:
         meta.scheduler_clock = time.perf_counter()
         meta.reqs_in_batch = self._reqs_in_batch
         meta.reqs_not_processed = self._reqs_not_processed
+        meta.reqs_to_abort_recv = self._reqs_abort_recv
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:
@@ -629,6 +634,7 @@ class NixlBaseConnectorScheduler:
         self._reqs_need_recv.clear()
         self._reqs_in_batch = set()
         self._reqs_not_processed = set()
+        self._reqs_abort_recv = set()
         self._reqs_need_send = {}
 
         return meta
@@ -637,6 +643,7 @@ class NixlBaseConnectorScheduler:
         """Stop heartbeating for requests whose KV transfer completed."""
         for req_id in connector_output.finished_recving or ():
             self._stop_heartbeat(req_id)
+            self._recving_req_ids.discard(req_id)
 
     def has_pending_push_work(self) -> bool:
         return False
