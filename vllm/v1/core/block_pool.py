@@ -178,6 +178,60 @@ def build_block_stored_event(
     )
 
 
+def build_partial_block_stored_event(
+    request: Request,
+    block_size: int,
+    kv_cache_group_id: int,
+    num_tokens: int,
+    *,
+    hash_block_size: int,
+    num_hash_lookahead_tokens: int,
+    medium: str = MEDIUM_GPU,
+) -> BlockStored:
+    """Report a partial entry: the prefix ending at `num_tokens`, inside
+    physical block `(num_tokens - 1) // block_size`.
+
+    The parent is the previous full physical block, whose hash the full-block
+    event published. The previous `hash_block_size` boundary is never
+    published when `block_size > hash_block_size`, so a consumer that chains
+    events (an external KV router) would reject the entry.
+    """
+    block_hashes = request.block_hashes
+    start = (num_tokens - 1) // block_size * block_size
+    curr_mm_idx = 0
+    if start and request.mm_features:
+        curr_mm_idx, _ = get_mm_features_in_window(
+            request.mm_features, start, num_tokens
+        )
+    extra_keys, _ = _generate_event_extra_keys(
+        request, start, num_tokens, curr_mm_idx, num_hash_lookahead_tokens
+    )
+    lora = request.lora_request
+    return BlockStored(
+        block_hashes=[
+            maybe_convert_block_hash(block_hashes[num_tokens // hash_block_size - 1])
+        ],
+        parent_block_hash=(
+            maybe_convert_block_hash(block_hashes[start // hash_block_size - 1])
+            if start
+            else None
+        ),
+        token_ids=request.all_token_ids[start:num_tokens],
+        block_size=num_tokens - start,
+        lora_id=lora.adapter_id if lora else None,
+        medium=medium,
+        lora_name=lora.name if lora else None,
+        extra_keys=to_event_extra_keys([extra_keys]),
+        group_idx=kv_cache_group_id,
+        session_id=request.session_id,
+        lookahead_token_ids=(
+            [request.all_token_ids[num_tokens : num_tokens + num_hash_lookahead_tokens]]
+            if num_hash_lookahead_tokens
+            else None
+        ),
+    )
+
+
 class BlockPool:
     """BlockPool that manages KVCacheBlocks.
     It provides methods to allocate, free and cache the kv cache blocks. The
@@ -493,12 +547,11 @@ class BlockPool:
             self._unmaterialized_block_ids.add(block.block_id)
         if self.enable_kv_cache_events and not already_cached:
             self.kv_event_queue.append(
-                build_block_stored_event(
+                build_partial_block_stored_event(
                     request,
-                    self.hash_block_size,
+                    block_size,
                     kv_cache_group_id,
-                    num_hash_blocks - 1,
-                    num_hash_blocks,
+                    num_tokens,
                     hash_block_size=self.hash_block_size,
                     num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                     medium=self.medium,
