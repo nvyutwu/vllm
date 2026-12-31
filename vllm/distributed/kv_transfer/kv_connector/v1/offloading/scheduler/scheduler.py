@@ -306,6 +306,11 @@ class _StoreJobSink:
             _ConnectorMetricName.DROPPED_CHUNKS, num_chunks
         )
 
+    def record_skipped_short_partial_tail(self) -> None:
+        self._scheduler._connector_stats.increase_counter(
+            _ConnectorMetricName.STORE_SKIPPED_SHORT_PARTIAL_TAIL
+        )
+
     def add_job(
         self,
         req_id: ReqId,

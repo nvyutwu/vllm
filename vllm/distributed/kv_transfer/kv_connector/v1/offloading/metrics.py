@@ -59,6 +59,9 @@ class _ConnectorMetricName:
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
     DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
+    STORE_SKIPPED_SHORT_PARTIAL_TAIL = (
+        "vllm:kv_offload_store_skipped_short_partial_tail"
+    )
     READY = "vllm:kv_offload_ready"
 
 
@@ -161,6 +164,14 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 "Number of KV offload chunks dropped because a source block "
                 "was reused before the chunk could be stored."
             ),
+        ),
+        _ConnectorMetricName.STORE_SKIPPED_SHORT_PARTIAL_TAIL: (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Number of partial-tail hand-offs skipped because their "
+                    "boundary is shorter than min_partial_tail_tokens."
+                ),
+            )
         ),
     }
 

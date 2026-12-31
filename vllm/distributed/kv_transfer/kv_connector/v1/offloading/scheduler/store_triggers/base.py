@@ -83,6 +83,10 @@ class StoreJobSink(Protocol):
         """Count chunks dropped because a source block was reused."""
         ...
 
+    def record_skipped_short_partial_tail(self) -> None:
+        """Count a partial-tail store skipped by min_partial_tail_tokens."""
+        ...
+
     def add_job(
         self,
         req_id: ReqId,

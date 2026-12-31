@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.config import (
     OffloadAccessMode,
     OffloadingConfig,
     get_bool_option,
+    get_int_option,
 )
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -961,6 +962,7 @@ class OffloadingSpec(ABC):
     extra_config_keys: ClassVar[frozenset[str]] = frozenset(
         {
             "access_mode",
+            "min_partial_tail_tokens",
             "offload_prompt_only",
             "self_describing_kv_events",
             "store_trigger",
@@ -1048,6 +1050,14 @@ class OffloadingSpec(ABC):
             False
             if StoreTrigger.ON_PREEMPTION in self.store_triggers
             else get_bool_option(self.extra_config, "offload_prompt_only", True)
+        )
+
+        # Shortest partial-tail boundary (tokens from the start of the prompt)
+        # worth storing. A partial tail costs one fixed-size pool row per KV
+        # cache group whatever its length, while the prefill it can save is
+        # proportional to the tail. 0 (default) stores every partial tail.
+        self.min_partial_tail_tokens: int = max(
+            0, get_int_option(self.extra_config, "min_partial_tail_tokens", 0)
         )
 
         # Direction(s) in which this connector's managers may transfer data.
