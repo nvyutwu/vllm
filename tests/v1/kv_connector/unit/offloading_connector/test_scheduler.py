@@ -759,6 +759,33 @@ def _reduce_kv_connector_stats(runner):
     return reduced
 
 
+@pytest.mark.parametrize(("minimum", "stored"), [(0, True), (28, True), (29, False)])
+def test_min_partial_tail_tokens_gates_on_the_boundary(minimum: int, stored: bool):
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda config: config._replace(min_partial_tail_tokens=minimum)
+    )
+    _make_partial_tail_request(scheduler)
+    req_status = scheduler._req_status["req"]
+    req_status.group_states[0].block_ids[:] = [11, 12]
+    req_status.group_states[1].block_ids[:] = [0, 21]
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger, **_: generate_store_output(keys)
+    )
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 99, 28)]},
+        )
+    )
+
+    assert bool(_partial_tail_store_jobs(scheduler, output)) is stored
+    skipped = scheduler._connector_stats.reduce().get(
+        "vllm:kv_offload_store_skipped_short_partial_tail", 0
+    )
+    assert skipped == (0 if stored else 1)
+
+
 def test_partial_tail_store_uses_attention_and_recurrent_cow_sources():
     scheduler = _make_partial_tail_scheduler()
     request = _make_partial_tail_request(scheduler)

@@ -121,6 +121,9 @@ class SchedulerOffloadConfig(NamedTuple):
     retention_interval: int | None = None
     dcp_world_size: int = 1
     sync_load_budget_bytes: int = 0
+    # Shortest prompt tail (absolute boundary, in tokens) stored as a partial
+    # tail. 0 keeps every partial tail.
+    min_partial_tail_tokens: int = 0
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
 
@@ -278,6 +281,9 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
+            min_partial_tail_tokens=(
+                spec.min_partial_tail_tokens if supports_partial_tail else 0
+            ),
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(

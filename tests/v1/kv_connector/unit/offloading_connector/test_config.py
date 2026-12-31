@@ -1488,12 +1488,14 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
         access_mode="read",
         blocks_per_chunk=2,
         canonical_layout=False,
+        min_partial_tail_tokens=6144,
         offload_prompt_only=False,
         self_describing_kv_events=True,
         store_trigger="on_compute",
         sync_load_budget_bytes=1024,
     )
     assert spec.blocks_per_chunk == 2
+    assert spec.min_partial_tail_tokens == 6144
     assert spec.access_mode.can_read and not spec.access_mode.can_write
     assert not spec.offload_prompt_only
     assert spec.store_triggers == (StoreTrigger.ON_COMPUTE,)

@@ -827,6 +827,7 @@ class OffloadingSpec(ABC):
     extra_config_keys: ClassVar[frozenset[str]] = frozenset(
         {
             "access_mode",
+            "min_partial_tail_tokens",
             "offload_prompt_only",
             "self_describing_kv_events",
             "store_trigger",
@@ -909,6 +910,14 @@ class OffloadingSpec(ABC):
             False
             if StoreTrigger.ON_PREEMPTION in self.store_triggers
             else bool(self.extra_config.get("offload_prompt_only", True))
+        )
+
+        # Shortest partial-tail boundary (tokens from the start of the prompt)
+        # worth storing. A partial tail costs one fixed-size pool row per KV
+        # cache group whatever its length, while the prefill it can save is
+        # proportional to the tail. 0 (default) stores every partial tail.
+        self.min_partial_tail_tokens: int = max(
+            0, int(self.extra_config.get("min_partial_tail_tokens", 0))
         )
 
         # Direction(s) in which this connector's managers may transfer data.
