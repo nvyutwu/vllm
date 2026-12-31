@@ -551,7 +551,7 @@ class BlockPool:
             self._unmaterialized_block_ids.add(block.block_id)
         if self.enable_kv_cache_events and not already_cached:
             parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
-                request, num_tokens
+                request, num_tokens, block_size
             )
             parent_block_hash = (
                 maybe_convert_block_hash(parent_hash)
@@ -612,13 +612,20 @@ class BlockPool:
         self,
         request: Request,
         num_tokens: int,
+        block_size: int,
     ) -> tuple[BlockHash | None, int]:
-        num_hash_blocks = num_tokens // self.hash_block_size
-        parent_hash = (
-            request.block_hashes[num_hash_blocks - 2] if num_hash_blocks > 1 else None
+        # Parent the entry on the previous full physical block, whose hash the
+        # full-block event published. The previous `hash_block_size` boundary
+        # is never published when `block_size > hash_block_size`, so a consumer
+        # that chains events (an external KV router) would reject the entry.
+        num_full_blocks = (num_tokens - 1) // block_size
+        if num_full_blocks == 0:
+            return None, 0
+        scale = block_size // self.hash_block_size
+        return (
+            request.block_hashes[num_full_blocks * scale - 1],
+            num_full_blocks * block_size,
         )
-        block_start = (num_hash_blocks - 1) * self.hash_block_size
-        return parent_hash, block_start
 
     def _remove_cached_block_hashes(
         self,
