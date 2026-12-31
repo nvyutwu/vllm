@@ -2279,7 +2279,7 @@ def test_full_attention_hit_end_before_mamba_narrowing():
     assert end is None or end <= tokens
 
     # A skipped lookup clears it.
-    request.skip_reading_external_kv = True
+    request.has_failed_kv_load = True
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     assert scheduler.get_external_full_attention_hit_end(request) is None
 

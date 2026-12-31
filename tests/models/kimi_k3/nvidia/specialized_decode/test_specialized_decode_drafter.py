@@ -57,6 +57,11 @@ def _weights(vocab, rank, exact, g):
     )
 
 
+class _Spec(types.SimpleNamespace):
+    def __getattr__(self, name):
+        return types.MethodType(getattr(DSparkSpeculator, name), self)
+
+
 def _setup(R, k, vocab, rank, dtype, exact, fp64, seed=0, max_reqs=None):
     g = torch.Generator(device="cuda").manual_seed(seed)
     max_reqs = max_reqs or R + 3
@@ -98,7 +103,7 @@ def _setup(R, k, vocab, rank, dtype, exact, fp64, seed=0, max_reqs=None):
         idx[(R - 1) * k :] = -1
     temp = torch.rand(max_reqs, generator=g, device="cuda") * 1.5 + 0.2
     temp[slots[0]] = 0.0  # one greedy request
-    spec = types.SimpleNamespace(
+    spec = _Spec(
         model=model,
         num_speculative_steps=k,
         max_num_reqs=max_reqs,
@@ -118,14 +123,11 @@ def _setup(R, k, vocab, rank, dtype, exact, fp64, seed=0, max_reqs=None):
         _step_cols=torch.arange(k, dtype=torch.int32, device="cuda"),
         _d2t_scatter_index=None,
         _draft_topk=None,
+        _fuse_markov_bias=False,
         draft_watermarker=None,
         acceptance_estimator=None,
         use_confidence_head=False,
         use_fp64_gumbel=fp64,
-    )
-    spec._sample_logits = types.MethodType(DSparkSpeculator._sample_logits, spec)
-    spec._maybe_predict_acceptance = types.MethodType(
-        DSparkSpeculator._maybe_predict_acceptance, spec
     )
     head_hidden = (
         torch.randn(num_tokens, HIDDEN, generator=g, device="cuda") * 0.5
@@ -289,10 +291,10 @@ def test_fused_markov_gumbel_keys_match_stock(R, k, rows, monkeypatch):
         gumbel._gumbel_sample_kernel[(R, nb)](
             arg, arg.stride(0), ref, ref.stride(0),
             None, 0, 0, None, None, 0, None,
-            logits, logits.stride(0), idx, spec.seeds ^ (step << 32), pos,
+            logits, logits.stride(0), None, 0, idx, spec.seeds ^ (step << 32), pos,
             spec.temperature, vocab,
             BLOCK_SIZE=markov.VB, IS_DRAFTING=True, APPLY_TEMPERATURE=True,
-            USE_FP64=False, PER_TOKEN_COL=False,
+            USE_FP64=False, PER_TOKEN_COL=False, HAS_BIAS=False,
         )  # fmt: skip
         valid = idx >= 0
         got = maxima[step][:R][valid]
